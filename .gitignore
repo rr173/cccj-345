@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+warehouse.db
+warehouse.db-wal
+warehouse.db-shm

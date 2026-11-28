@@ -1,0 +1,267 @@
+"""HTTP layer for the paper roll warehouse service."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import APIRouter, Depends, FastAPI, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, StrictInt
+from starlette.requests import Request
+
+from . import repo
+from .db import connect, init_db
+from .model import DomainError, RollView
+
+
+DEFAULT_DB_PATH = "warehouse.db"
+
+
+# --------------------------------------------------------------------------
+# request bodies
+# --------------------------------------------------------------------------
+
+
+class RegisterRollIn(BaseModel):
+    length_mm: StrictInt = Field(gt=0, description="原卷长度，整数毫米")
+
+
+class CutIn(BaseModel):
+    lengths_mm: list[StrictInt] = Field(
+        min_length=2, description="按顺序切出的相邻段长度，整数毫米"
+    )
+
+
+class JoinIn(BaseModel):
+    roll_ids: list[StrictInt] = Field(
+        min_length=2, description="按首尾顺序拼接的在库卷编号"
+    )
+
+
+class DefectIn(BaseModel):
+    origin_roll_id: StrictInt
+    start_mm: StrictInt = Field(ge=0, description="半开区间起点（含）")
+    end_mm: StrictInt = Field(gt=0, description="半开区间终点（不含）")
+    inspector: str = Field(min_length=1)
+
+
+class RevokeIn(BaseModel):
+    inspector: str = Field(min_length=1)
+
+
+class PickIn(BaseModel):
+    length_mm: StrictInt = Field(gt=0)
+    inspector: str | None = None
+
+
+# --------------------------------------------------------------------------
+# serialisation
+# --------------------------------------------------------------------------
+
+
+def _piece_json(piece: Any) -> dict:
+    return {
+        "seq": piece.seq,
+        "position_mm": piece.position_mm,
+        "position_end_mm": piece.position_end_mm,
+        "origin_roll_id": piece.origin_roll_id,
+        "origin_start_mm": piece.origin_start_mm,
+        "origin_end_mm": piece.origin_end_mm,
+        "length_mm": piece.length_mm,
+    }
+
+
+def roll_json(view: RollView) -> dict:
+    return {
+        "roll_id": view.roll_id,
+        "length_mm": view.length_mm,
+        "status": view.status,
+        "is_origin": view.is_origin,
+        "pieces": [_piece_json(p) for p in view.pieces],
+    }
+
+
+def defect_json(row: dict) -> dict:
+    return {
+        "defect_id": int(row["id"]),
+        "origin_roll_id": int(row["origin_roll_id"]),
+        "start_mm": int(row["start_mm"]),
+        "end_mm": int(row["end_mm"]),
+        "inspector": row["inspector"],
+        "active": bool(row["active"]),
+        "created_at": row["created_at"],
+        "revoked_at": row["revoked_at"],
+        "revoked_by": row["revoked_by"],
+    }
+
+
+def hit_json(hit: Any) -> dict:
+    return {
+        "roll_id": hit.roll_id,
+        "position_start_mm": hit.position_start_mm,
+        "position_end_mm": hit.position_end_mm,
+        "origin_roll_id": hit.origin_roll_id,
+        "origin_start_mm": hit.origin_start_mm,
+        "origin_end_mm": hit.origin_end_mm,
+        "defect_id": hit.defect_id,
+        "defect_start_mm": hit.defect_start_mm,
+        "defect_end_mm": hit.defect_end_mm,
+    }
+
+
+# --------------------------------------------------------------------------
+# app factory
+# --------------------------------------------------------------------------
+
+
+def create_app(db_path: str = DEFAULT_DB_PATH) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        init_db(db_path)
+        yield
+
+    app = FastAPI(
+        title="纸品工坊仓库服务",
+        version="1.0.0",
+        description=(
+            "原卷入库、切分/拼接、缺陷登记与撤销、按缺陷区间查询现存命中、"
+            "以及单卷连续无缺陷领料。长度与位置一律为整数毫米。"
+        ),
+        lifespan=lifespan,
+    )
+    app.state.db_path = db_path
+
+    @app.exception_handler(DomainError)
+    async def domain_error_handler(_: Request, exc: DomainError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.code, "detail": exc.message},
+        )
+
+    def db():
+        conn = connect(db_path)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    router = APIRouter(prefix="/api/v1")
+
+    @router.post("/rolls", status_code=201)
+    def register_roll(body: RegisterRollIn, conn=Depends(db)):
+        return roll_json(repo.register_roll(conn, body.length_mm))
+
+    @router.get("/rolls")
+    def list_rolls(
+        include_consumed: bool = Query(False),
+        conn=Depends(db),
+    ):
+        return [
+            roll_json(v)
+            for v in repo.list_rolls(conn, include_consumed=include_consumed)
+        ]
+
+    @router.get("/rolls/{roll_id}")
+    def get_roll(roll_id: int, conn=Depends(db)):
+        return roll_json(repo.get_roll(conn, roll_id))
+
+    @router.post("/rolls/{roll_id}/cuts", status_code=201)
+    def cut_roll(roll_id: int, body: CutIn, conn=Depends(db)):
+        return [roll_json(v) for v in repo.cut_roll(conn, roll_id, body.lengths_mm)]
+
+    @router.post("/joins", status_code=201)
+    def join_rolls(body: JoinIn, conn=Depends(db)):
+        return roll_json(repo.join_rolls(conn, body.roll_ids))
+
+    @router.post("/defects", status_code=201)
+    def register_defect(body: DefectIn, conn=Depends(db)):
+        return defect_json(
+            repo.register_defect(
+                conn,
+                origin_roll_id=body.origin_roll_id,
+                start_mm=body.start_mm,
+                end_mm=body.end_mm,
+                inspector=body.inspector,
+            )
+        )
+
+    @router.get("/defects")
+    def query_defects(
+        origin_roll_id: int = Query(...),
+        start_mm: int = Query(..., ge=0),
+        end_mm: int = Query(..., gt=0),
+        conn=Depends(db),
+    ):
+        hits = repo.query_defects(conn, origin_roll_id, start_mm, end_mm)
+        return {
+            "origin_roll_id": origin_roll_id,
+            "start_mm": start_mm,
+            "end_mm": end_mm,
+            "hits": [hit_json(h) for h in hits],
+        }
+
+    @router.post("/defects/{defect_id}/revoke")
+    def revoke_defect(defect_id: int, body: RevokeIn, conn=Depends(db)):
+        return defect_json(repo.revoke_defect(conn, defect_id, body.inspector))
+
+    @router.post("/picks", status_code=201)
+    def pick(body: PickIn, conn=Depends(db)):
+        result = repo.pick(conn, body.length_mm, body.inspector)
+        result = dict(result)
+        result["remainders"] = [roll_json(v) for v in result["remainders"]]
+        return jsonable_encoder(result)
+
+    @router.get("/picks/{pick_id}")
+    def get_pick(pick_id: int, conn=Depends(db)):
+        row = conn.execute("SELECT * FROM picks WHERE id = ?", (pick_id,)).fetchone()
+        return _pick_json(conn, row)
+
+    @router.get("/picks")
+    def list_picks(conn=Depends(db)):
+        rows = conn.execute("SELECT * FROM picks ORDER BY id").fetchall()
+        return [_pick_json(conn, r) for r in rows]
+
+    app.include_router(router)
+    return app
+
+
+def _pick_json(conn, row) -> dict:
+    from .model import NotFound
+
+    if row is None:
+        raise NotFound("pick does not exist")
+    fragments = conn.execute(
+        """
+        SELECT seq, origin_roll_id, origin_start_mm, length_mm
+          FROM pick_fragments WHERE pick_id = ? ORDER BY seq
+        """,
+        (int(row["id"]),),
+    ).fetchall()
+    remainders = conn.execute(
+        """
+        SELECT roll_id, part FROM pick_remainders
+         WHERE pick_id = ? ORDER BY id
+        """,
+        (int(row["id"]),),
+    ).fetchall()
+    return {
+        "pick_id": int(row["id"]),
+        "event_id": int(row["event_id"]),
+        "source_roll_id": int(row["source_roll_id"]),
+        "start_mm": int(row["start_mm"]),
+        "end_mm": int(row["start_mm"]) + int(row["length_mm"]),
+        "length_mm": int(row["length_mm"]),
+        "created_at": row["created_at"],
+        "fragments": [
+            {
+                "seq": int(f["seq"]),
+                "origin_roll_id": int(f["origin_roll_id"]),
+                "origin_start_mm": int(f["origin_start_mm"]),
+                "length_mm": int(f["length_mm"]),
+            }
+            for f in fragments
+        ],
+        "remainder_roll_ids": [int(r["roll_id"]) for r in remainders],
+    }

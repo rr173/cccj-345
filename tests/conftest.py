@@ -60,6 +60,44 @@ def pick(client, length, inspector=None):
     return client.post("/api/v1/picks", json=body)
 
 
+def pick_to_customer(client, length, customer_id, inspector=None):
+    body = {"length_mm": length, "customer_id": customer_id}
+    if inspector:
+        body["inspector"] = inspector
+    return ok(client.post("/api/v1/picks", json=body))
+
+
+def recall(client, defect_id, created_by=None):
+    body = {"defect_id": defect_id}
+    if created_by:
+        body["created_by"] = created_by
+    return client.post("/api/v1/recalls", json=body)
+
+
+def get_recall(client, recall_id):
+    return ok(client.get(f"/api/v1/recalls/{recall_id}"))
+
+
+def disposition(client, recall_id, customer_id, pick_id, start, end, kind="returned", actor=None):
+    body = {
+        "customer_id": customer_id,
+        "pick_id": pick_id,
+        "start_mm": start,
+        "end_mm": end,
+        "kind": kind,
+    }
+    if actor:
+        body["actor"] = actor
+    return client.post(f"/api/v1/recalls/{recall_id}/dispositions", json=body)
+
+
+def release(client, item_id, start, end, inspector=None):
+    body = {"start_mm": start, "end_mm": end}
+    if inspector:
+        body["inspector"] = inspector
+    return client.post(f"/api/v1/quarantine/{item_id}/releases", json=body)
+
+
 def assert_piece_chain(roll):
     """Pieces are ordered, contiguous in-position and cover the roll length."""
     position = 0

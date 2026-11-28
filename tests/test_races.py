@@ -285,3 +285,250 @@ def test_schema_rejects_defect_rewrite_but_allows_revocation(db_path):
             repo.revoke_defect(conn, d["id"], "alice")
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# customer recall races
+# ---------------------------------------------------------------------------
+
+
+def _hand_over(path, length, customer="CUST-A"):
+    conn = connect(path)
+    try:
+        roll = repo.register_roll(conn, length + 100)
+        picked = repo.pick(conn, length, customer_id=customer)
+        return roll, picked
+    finally:
+        conn.close()
+
+
+def _setup_recall(path, defect_start, defect_end, length=300, customer="CUST-A"):
+    conn = connect(path)
+    try:
+        repo.register_roll(conn, length + 100)
+        picked = repo.pick(conn, length, customer_id=customer)
+        # Address the defect in the origin coordinates of the handed-over
+        # material, whatever stock roll the picker happened to choose.
+        fragment = picked["fragments"][0]
+        origin_id = fragment["origin_roll_id"]
+        base = fragment["origin_start_mm"]
+        defect = repo.register_defect(
+            conn, origin_id, base + defect_start, base + defect_end, "alice"
+        )
+        recall = repo.create_recall(conn, defect["id"], "qa")
+        return origin_id, base, picked, defect, recall
+    finally:
+        conn.close()
+
+
+def _race(path, functions):
+    barrier = threading.Barrier(len(functions))
+    outcomes: list[object] = [None] * len(functions)
+
+    def run(index, fn):
+        conn = connect(path)
+        try:
+            barrier.wait(timeout=10)
+            outcomes[index] = fn(conn)
+        except Exception as exc:  # noqa: BLE001 - recorded
+            outcomes[index] = exc
+        finally:
+            conn.close()
+
+    _run_threads([lambda i=i, f=f: run(i, f) for i, f in enumerate(functions)])
+    return outcomes
+
+
+def test_concurrent_duplicate_returns_create_exactly_one_quarantine_item(db_path):
+    path = str(db_path)
+    successes = 0
+    for _ in range(20):
+        _, _, picked, _, recall = _setup_recall(path, 0, 300)
+        recall_id = recall["recall_id"]
+
+        def do_return(conn):
+            return repo.register_disposition(
+                conn, recall_id, "CUST-A", picked["pick_id"], 0, 300, "returned"
+            )
+
+        outcomes = _race(path, [do_return, do_return])
+        ok_count = sum(not isinstance(o, Exception) for o in outcomes)
+        assert ok_count == 1, outcomes
+        successes += 1
+
+    conn = connect(path)
+    try:
+        assert (
+            conn.execute("SELECT COUNT(*) FROM dispositions").fetchone()[0]
+            == successes
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM quarantine_items").fetchone()[0]
+            == successes
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM recall_segments WHERE status = 'returned'"
+            ).fetchone()[0]
+            == successes
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM recall_segments WHERE status = 'pending'"
+            ).fetchone()[0]
+            == 0
+        )
+    finally:
+        conn.close()
+
+
+def test_concurrent_return_and_destroy_produce_one_outcome(db_path):
+    path = str(db_path)
+    returned = 0
+    destroyed = 0
+    for _ in range(20):
+        _, _, picked, _, recall = _setup_recall(path, 0, 300)
+        recall_id = recall["recall_id"]
+
+        def do_return(conn):
+            return repo.register_disposition(
+                conn, recall_id, "CUST-A", picked["pick_id"], 0, 300, "returned"
+            )
+
+        def do_destroy(conn):
+            return repo.register_disposition(
+                conn, recall_id, "CUST-A", picked["pick_id"], 0, 300, "destroyed"
+            )
+
+        outcomes = _race(path, [do_return, do_destroy])
+        winners = [o for o in outcomes if not isinstance(o, Exception)]
+        assert len(winners) == 1, outcomes
+        if winners[0]["kind"] == "returned":
+            returned += 1
+        else:
+            destroyed += 1
+
+    conn = connect(path)
+    try:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM recall_segments WHERE status = 'returned'"
+            ).fetchone()[0]
+            == returned
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM recall_segments WHERE status = 'destroyed'"
+            ).fetchone()[0]
+            == destroyed
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM dispositions").fetchone()[0]
+            == returned + destroyed
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM quarantine_items").fetchone()[0]
+            == returned
+        )
+    finally:
+        conn.close()
+
+
+def test_concurrent_releases_of_same_segment_release_once(db_path):
+    path = str(db_path)
+    for _ in range(20):
+        origin_id, base, picked, defect, recall = _setup_recall(path, 0, 300)
+        conn = connect(path)
+        try:
+            item = repo.register_disposition(
+                conn, recall["recall_id"], "CUST-A", picked["pick_id"],
+                0, 300, "returned",
+            )["quarantine_item_id"]
+            repo.revoke_defect(conn, defect["id"], "alice")
+        finally:
+            conn.close()
+
+        def do_release(conn):
+            return repo.release_quarantine(conn, item, 0, 300)
+
+        outcomes = _race(path, [do_release, do_release])
+        winners = [o for o in outcomes if not isinstance(o, Exception)]
+        assert len(winners) == 1, outcomes
+        losers = [o for o in outcomes if isinstance(o, Exception)]
+        assert isinstance(losers[0], Conflict)
+
+    conn = connect(path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM releases").fetchone()[0] == 20
+        assert (
+            conn.execute("SELECT COUNT(*) FROM quarantine_items").fetchone()[0]
+            == 20
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM quarantine_items "
+                "WHERE status = 'in_quarantine'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM rolls WHERE status = 'in_stock' "
+                "AND is_origin = 0"
+            ).fetchone()[0]
+            == 20
+        )
+    finally:
+        conn.close()
+
+
+def test_concurrent_new_defect_and_release_never_let_flagged_material_out(db_path):
+    """A release and a later defect race; the outcome is consistent either way.
+
+    Invariant: if the defect's event precedes the release's event, the
+    released piece does not overlap that defect.
+    """
+    path = str(db_path)
+    for _ in range(20):
+        origin_id, base, picked, defect, recall = _setup_recall(path, 0, 300)
+        conn = connect(path)
+        try:
+            item = repo.register_disposition(
+                conn, recall["recall_id"], "CUST-A", picked["pick_id"],
+                0, 300, "returned",
+            )["quarantine_item_id"]
+            repo.revoke_defect(conn, defect["id"], "alice")
+        finally:
+            conn.close()
+
+        def do_release(conn):
+            return repo.release_quarantine(conn, item, 0, 300)
+
+        def do_defect(conn):
+            return repo.register_defect(
+                conn, origin_id, base + 100, base + 200, "bob"
+            )
+
+        outcomes = _race(path, [do_release, do_defect])
+        released, new_defect = outcomes
+        assert not isinstance(new_defect, Exception), new_defect
+
+    conn = connect(path)
+    try:
+        offenders = conn.execute(
+            """
+            SELECT r.id
+              FROM releases AS r
+              JOIN quarantine_pieces AS qp
+                ON qp.item_id = r.quarantine_item_id
+              JOIN defects AS d
+                ON d.origin_roll_id = qp.origin_roll_id
+               AND d.active = 1
+               AND d.event_id < r.event_id
+             WHERE qp.origin_start_mm < d.end_mm
+               AND qp.origin_start_mm + qp.length_mm > d.start_mm
+            """
+        ).fetchall()
+        assert offenders == []
+    finally:
+        conn.close()

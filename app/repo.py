@@ -446,13 +446,25 @@ def revoke_defect(conn: sqlite3.Connection, defect_id: int, inspector: str) -> d
         if not bool(row["active"]):
             raise Conflict(f"defect {defect_id} is already revoked")
         record_event(conn, "revoke_defect")
+        now = utcnow()
         conn.execute(
             """
             UPDATE defects
                SET active = 0, revoked_at = ?, revoked_by = ?
              WHERE id = ? AND active = 1
             """,
-            (utcnow(), inspector, defect_id),
+            (now, inspector, defect_id),
+        )
+        # Stop pursuing only what is still unresolved.  Material a customer
+        # already returned or confirmed destroyed keeps that outcome.
+        conn.execute(
+            """
+            UPDATE recall_segments
+               SET status = 'stopped', updated_at = ?
+             WHERE status = 'pending'
+               AND recall_id IN (SELECT id FROM recalls WHERE defect_id = ?)
+            """,
+            (now, defect_id),
         )
         return dict(
             conn.execute(
@@ -661,7 +673,10 @@ def _first_free_start(
 
 
 def pick(
-    conn: sqlite3.Connection, length_mm: int, inspector: str | None = None
+    conn: sqlite3.Connection,
+    length_mm: int,
+    inspector: str | None = None,
+    customer_id: str | None = None,
 ) -> dict:
     """Take one contiguous, defect-free interval from a single stock roll.
 
@@ -669,6 +684,10 @@ def pick(
     The interval may cross joints inside one roll but is never assembled from
     non-adjacent material: if no single interval is long enough, the request
     fails even when the total free material would suffice.
+
+    When ``customer_id`` is supplied the hand-over is bound to that customer.
+    Such a pick is the only kind of hand-over that can later be recalled;
+    historical picks and ordinary internal picks keep working unchanged.
     """
     if not _is_int(length_mm) or length_mm <= 0:
         raise DomainError("length_mm must be a positive integer number of millimetres")
@@ -678,6 +697,12 @@ def pick(
         raise DomainError("inspector must be a non-empty string when provided")
     if inspector is not None:
         inspector = inspector.strip()
+    if customer_id is not None and (
+        not isinstance(customer_id, str) or not customer_id.strip()
+    ):
+        raise DomainError("customer_id must be a non-empty string when provided")
+    if customer_id is not None:
+        customer_id = customer_id.strip()
 
     now = utcnow()
     with write_tx(conn):
@@ -708,6 +733,7 @@ def pick(
                 start_mm=start,
                 length_mm=length_mm,
                 inspector=inspector,
+                customer_id=customer_id,
                 now=now,
                 event_id=event_id,
             )
@@ -727,6 +753,7 @@ def _execute_pick(
     start_mm: int,
     length_mm: int,
     inspector: str | None,
+    customer_id: str | None,
     now: str,
     event_id: int,
 ) -> dict:
@@ -743,10 +770,11 @@ def _execute_pick(
 
     cur = conn.execute(
         """
-        INSERT INTO picks(source_roll_id, start_mm, length_mm, created_at, event_id)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO picks(source_roll_id, start_mm, length_mm, customer_id,
+                          created_at, event_id)
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (source_roll_id, start_mm, length_mm, now, event_id),
+        (source_roll_id, start_mm, length_mm, customer_id, now, event_id),
     )
     pick_id = int(cur.lastrowid)
     conn.executemany(
@@ -784,6 +812,7 @@ def _execute_pick(
         "end_mm": end_mm,
         "length_mm": length_mm,
         "inspector": inspector,
+        "customer_id": customer_id,
         "created_at": now,
         "fragments": [
             {
@@ -796,3 +825,831 @@ def _execute_pick(
         ],
         "remainders": [get_roll(conn, rid) for rid in remainder_ids],
     }
+
+
+# --------------------------------------------------------------------------
+# customer recalls
+# --------------------------------------------------------------------------
+
+PENDING = "pending"
+RETURNED = "returned"
+DESTROYED = "destroyed"
+STOPPED = "stopped"
+
+DISPOSITION_KINDS = ("returned", "destroyed")
+
+
+def _pick_row(conn: sqlite3.Connection, pick_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM picks WHERE id = ?", (pick_id,)).fetchone()
+    if row is None:
+        raise NotFound(f"pick {pick_id} does not exist")
+    return row
+
+
+def _pick_layout(
+    conn: sqlite3.Connection, pick_id: int
+) -> list[tuple[int, int, int, int]]:
+    """Return ``(local_start, origin_roll_id, origin_start, length)`` rows.
+
+    A hand-over's local coordinates start at zero.  Fragments are stored in
+    order, so their pick-local start is the running sum of the earlier
+    fragment lengths even when the pick crosses a joint and the origin jumps.
+    """
+    rows = conn.execute(
+        """
+        SELECT seq, origin_roll_id, origin_start_mm, length_mm
+          FROM pick_fragments
+         WHERE pick_id = ?
+         ORDER BY seq
+        """,
+        (pick_id,),
+    ).fetchall()
+    layout: list[tuple[int, int, int, int]] = []
+    local = 0
+    for row in rows:
+        length = int(row["length_mm"])
+        layout.append(
+            (local, int(row["origin_roll_id"]), int(row["origin_start_mm"]), length)
+        )
+        local += length
+    return layout
+
+
+def _local_amounts(
+    layout: list[tuple[int, int, int, int]], start_mm: int, end_mm: int
+) -> list[dict]:
+    """Project a hand-over-local interval onto origin material, in order."""
+    amounts: list[dict] = []
+    for local_start, origin_id, origin_start, length in layout:
+        local_end = local_start + length
+        lo = max(local_start, start_mm)
+        hi = min(local_end, end_mm)
+        if lo >= hi:
+            continue
+        amounts.append(
+            {
+                "local_start_mm": lo,
+                "origin_roll_id": origin_id,
+                "origin_start_mm": origin_start + (lo - local_start),
+                "length_mm": hi - lo,
+            }
+        )
+    return amounts
+
+
+def _disposed_gaps(
+    conn: sqlite3.Connection, pick_id: int, length_mm: int
+) -> list[tuple[int, int]]:
+    """Hand-over-local intervals the customer no longer holds.
+
+    A disposition is the physical fact that material came back or was
+    destroyed.  Whatever was disposed -- under this or any other recall -- is
+    gone from the customer's hands.
+    """
+    rows = conn.execute(
+        """
+        SELECT start_mm, end_mm FROM dispositions
+         WHERE pick_id = ?
+         ORDER BY start_mm, end_mm
+        """,
+        (pick_id,),
+    ).fetchall()
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for row in rows:
+        lo = int(row["start_mm"])
+        hi = int(row["end_mm"])
+        if hi <= cursor:
+            continue
+        if lo > cursor:
+            gaps.append((cursor, lo))
+        cursor = hi
+    if cursor < length_mm:
+        gaps.append((cursor, length_mm))
+    return gaps
+
+
+def _covered(
+    intervals: list[tuple[int, int]], start_mm: int, end_mm: int
+) -> bool:
+    """Whether the sorted, disjoint interval list fully covers [start, end)."""
+    cursor = start_mm
+    for lo, hi in intervals:
+        if hi <= cursor:
+            continue
+        if lo > cursor:
+            return False
+        cursor = hi
+        if cursor >= end_mm:
+            return True
+    return cursor >= end_mm
+
+
+def _segment_rows(conn: sqlite3.Connection, recall_id: int) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT * FROM recall_segments
+         WHERE recall_id = ?
+         ORDER BY customer_id, pick_id, start_mm, id
+        """,
+        (recall_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def recall_json(conn: sqlite3.Connection, recall_id: int) -> dict:
+    row = conn.execute(
+        "SELECT * FROM recalls WHERE id = ?", (recall_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"recall {recall_id} does not exist")
+    segments = _segment_rows(conn, recall_id)
+    return {
+        "recall_id": int(row["id"]),
+        "defect_id": int(row["defect_id"]),
+        "origin_roll_id": int(row["origin_roll_id"]),
+        "defect_start_mm": int(row["defect_start_mm"]),
+        "defect_end_mm": int(row["defect_end_mm"]),
+        "created_by": row["created_by"],
+        "created_at": row["created_at"],
+        "segments": [
+            {
+                "segment_id": int(s["id"]),
+                "customer_id": s["customer_id"],
+                "pick_id": int(s["pick_id"]),
+                "start_mm": int(s["start_mm"]),
+                "end_mm": int(s["end_mm"]),
+                "notified_start_mm": int(s["notified_start_mm"]),
+                "notified_end_mm": int(s["notified_end_mm"]),
+                "status": s["status"],
+                "disposition_id": s["disposition_id"],
+            }
+            for s in segments
+        ],
+    }
+
+
+def list_recalls(conn: sqlite3.Connection) -> list[dict]:
+    ids = conn.execute("SELECT id FROM recalls ORDER BY id").fetchall()
+    return [recall_json(conn, int(r["id"])) for r in ids]
+
+
+def create_recall(
+    conn: sqlite3.Connection, defect_id: int, created_by: str | None = None
+) -> dict:
+    """Open the one recall for an active defect and notify its scope.
+
+    The scope is computed from material that customer-bound picks handed over
+    and that is still in the customers' hands.  Ordinary/internal picks have
+    no customer id and are never part of a recall.  Segments are expressed in
+    hand-over-local coordinates (zero at the pick's start).
+    """
+    if not _is_int(defect_id):
+        raise DomainError("defect_id must be an integer")
+    if created_by is not None and (
+        not isinstance(created_by, str) or not created_by.strip()
+    ):
+        raise DomainError("created_by must be a non-empty string when provided")
+    if created_by is not None:
+        created_by = created_by.strip()
+
+    with write_tx(conn):
+        defect = conn.execute(
+            "SELECT * FROM defects WHERE id = ?", (defect_id,)
+        ).fetchone()
+        if defect is None:
+            raise NotFound(f"defect {defect_id} does not exist")
+        if not bool(defect["active"]):
+            raise Conflict(
+                f"defect {defect_id} is revoked; a recall needs an active defect"
+            )
+        existing = conn.execute(
+            "SELECT id FROM recalls WHERE defect_id = ?", (defect_id,)
+        ).fetchone()
+        if existing is not None:
+            raise Conflict(
+                f"defect {defect_id} already has recall {int(existing['id'])}"
+            )
+
+        event_id = record_event(conn, "create_recall")
+        now = utcnow()
+        cur = conn.execute(
+            """
+            INSERT INTO recalls(defect_id, origin_roll_id, defect_start_mm,
+                                defect_end_mm, created_by, created_at, event_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                defect_id,
+                int(defect["origin_roll_id"]),
+                int(defect["start_mm"]),
+                int(defect["end_mm"]),
+                created_by,
+                now,
+                event_id,
+            ),
+        )
+        recall_id = int(cur.lastrowid)
+
+        defect_origin = int(defect["origin_roll_id"])
+        defect_start = int(defect["start_mm"])
+        defect_end = int(defect["end_mm"])
+
+        picks = conn.execute(
+            "SELECT * FROM picks WHERE customer_id IS NOT NULL ORDER BY id"
+        ).fetchall()
+        for pick_row in picks:
+            pick_id = int(pick_row["id"])
+            pick_length = int(pick_row["length_mm"])
+            layout = _pick_layout(conn, pick_id)
+            if not layout:
+                continue
+            lost: list[tuple[int, int]] = []
+            for gap_start, gap_end in _disposed_gaps(conn, pick_id, pick_length):
+                for amount in _local_amounts(layout, gap_start, gap_end):
+                    if amount["origin_roll_id"] != defect_origin:
+                        continue
+                    origin_lo = max(
+                        amount["origin_start_mm"], defect_start
+                    )
+                    origin_hi = min(
+                        amount["origin_start_mm"] + amount["length_mm"], defect_end
+                    )
+                    if origin_hi <= origin_lo:
+                        continue
+                    local_start = amount["local_start_mm"] + (
+                        origin_lo - amount["origin_start_mm"]
+                    )
+                    lost.append((local_start, local_start + (origin_hi - origin_lo)))
+            if not lost:
+                continue
+
+            lost.sort()
+            merged: list[tuple[int, int]] = []
+            for lo, hi in lost:
+                if merged and lo <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+                else:
+                    merged.append((lo, hi))
+            for lo, hi in merged:
+                conn.execute(
+                    """
+                    INSERT INTO recall_segments(
+                        recall_id, customer_id, pick_id, start_mm, end_mm,
+                        notified_start_mm, notified_end_mm, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (
+                        recall_id,
+                        str(pick_row["customer_id"]),
+                        pick_id,
+                        lo,
+                        hi,
+                        lo,
+                        hi,
+                        now,
+                    ),
+                )
+        return recall_json(conn, recall_id)
+
+
+def _split_pending_segment(
+    conn: sqlite3.Connection,
+    segment: sqlite3.Row,
+    overlap_start: int,
+    overlap_end: int,
+    status: str,
+    disposition_id: int,
+    now: str,
+) -> int:
+    """Mark the overlapped part handled and keep the untouched parts pending.
+
+    Children keep the parent's first-notified range, so partial handling never
+    shrinks what was originally notified.
+    """
+    seg_start = int(segment["start_mm"])
+    seg_end = int(segment["end_mm"])
+    notified_start = int(segment["notified_start_mm"])
+    notified_end = int(segment["notified_end_mm"])
+    conn.execute(
+        """
+        UPDATE recall_segments
+           SET start_mm = ?, end_mm = ?, status = ?, disposition_id = ?,
+               updated_at = ?
+         WHERE id = ?
+        """,
+        (overlap_start, overlap_end, status, disposition_id, now,
+         int(segment["id"])),
+    )
+    for lo, hi in ((seg_start, overlap_start), (overlap_end, seg_end)):
+        if lo >= hi:
+            continue
+        conn.execute(
+            """
+            INSERT INTO recall_segments(
+                recall_id, customer_id, pick_id, start_mm, end_mm,
+                notified_start_mm, notified_end_mm, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """,
+            (
+                int(segment["recall_id"]),
+                segment["customer_id"],
+                int(segment["pick_id"]),
+                lo,
+                hi,
+                notified_start,
+                notified_end,
+                now,
+            ),
+        )
+    return int(segment["id"])
+
+
+def _settle_overlapping_segments(
+    conn: sqlite3.Connection,
+    *,
+    pick_id: int,
+    customer_id: str,
+    start_mm: int,
+    end_mm: int,
+    status: str,
+    disposition_id: int,
+    now: str,
+) -> list[int]:
+    """Settle pending recall segments across every recall for this pick.
+
+    One physical act can resolve the same material under several recalls.
+    Only the overlapping part of each pending segment is settled; anything
+    else keeps being pursued.
+    """
+    rows = conn.execute(
+        """
+        SELECT * FROM recall_segments
+         WHERE pick_id = ?
+           AND customer_id = ?
+           AND status = 'pending'
+           AND start_mm < ?
+           AND end_mm > ?
+         ORDER BY recall_id, start_mm, id
+        """,
+        (pick_id, customer_id, end_mm, start_mm),
+    ).fetchall()
+    touched: list[int] = []
+    for segment in rows:
+        overlap_start = max(int(segment["start_mm"]), start_mm)
+        overlap_end = min(int(segment["end_mm"]), end_mm)
+        if overlap_end <= overlap_start:
+            continue
+        touched.append(
+            _split_pending_segment(
+                conn, segment, overlap_start, overlap_end, status,
+                disposition_id, now,
+            )
+        )
+    return touched
+
+
+def _quarantine_item_json(conn: sqlite3.Connection, item_id: int) -> dict:
+    row = conn.execute(
+        "SELECT * FROM quarantine_items WHERE id = ?", (item_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"quarantine item {item_id} does not exist")
+    pieces = conn.execute(
+        """
+        SELECT seq, position_mm, origin_roll_id, origin_start_mm, length_mm
+          FROM quarantine_pieces WHERE item_id = ? ORDER BY seq
+        """,
+        (item_id,),
+    ).fetchall()
+    return {
+        "quarantine_item_id": int(row["id"]),
+        "disposition_id": row["disposition_id"],
+        "parent_item_id": row["parent_item_id"],
+        "pick_id": int(row["pick_id"]),
+        "customer_id": row["customer_id"],
+        "length_mm": int(row["length_mm"]),
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "pieces": [
+            {
+                "seq": int(p["seq"]),
+                "position_mm": int(p["position_mm"]),
+                "position_end_mm": int(p["position_mm"]) + int(p["length_mm"]),
+                "origin_roll_id": int(p["origin_roll_id"]),
+                "origin_start_mm": int(p["origin_start_mm"]),
+                "origin_end_mm": int(p["origin_start_mm"]) + int(p["length_mm"]),
+                "length_mm": int(p["length_mm"]),
+            }
+            for p in pieces
+        ],
+    }
+
+
+def get_quarantine_item(conn: sqlite3.Connection, item_id: int) -> dict:
+    return _quarantine_item_json(conn, item_id)
+
+
+def list_quarantine_items(
+    conn: sqlite3.Connection, status: str | None = None
+) -> list[dict]:
+    if status is None:
+        rows = conn.execute("SELECT id FROM quarantine_items ORDER BY id").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id FROM quarantine_items WHERE status = ? ORDER BY id",
+            (status,),
+        ).fetchall()
+    return [_quarantine_item_json(conn, int(r["id"])) for r in rows]
+
+
+def register_disposition(
+    conn: sqlite3.Connection,
+    recall_id: int,
+    customer_id: str,
+    pick_id: int,
+    start_mm: int,
+    end_mm: int,
+    kind: str,
+    actor: str | None = None,
+) -> dict:
+    """Record that a customer returned material or confirmed its destruction.
+
+    The interval is in hand-over-local coordinates.  It must be entirely in
+    the customer's hands and entirely pending under this recall.  A valid act
+    also settles the overlapping pending parts of every other recall for the
+    same hand-over.  Invalid or duplicate acts write nothing.
+    """
+    if not _is_int(recall_id):
+        raise DomainError("recall_id must be an integer")
+    if not isinstance(customer_id, str) or not customer_id.strip():
+        raise DomainError("customer_id must not be empty")
+    customer_id = customer_id.strip()
+    if not _is_int(pick_id):
+        raise DomainError("pick_id must be an integer")
+    start_mm, end_mm = _validate_interval(start_mm, end_mm)
+    if kind not in DISPOSITION_KINDS:
+        raise DomainError("kind must be 'returned' or 'destroyed'")
+    if actor is not None and (not isinstance(actor, str) or not actor.strip()):
+        raise DomainError("actor must be a non-empty string when provided")
+    if actor is not None:
+        actor = actor.strip()
+
+    with write_tx(conn):
+        recall = conn.execute(
+            "SELECT r.*, d.active AS defect_active "
+            "FROM recalls AS r JOIN defects AS d ON d.id = r.defect_id "
+            "WHERE r.id = ?",
+            (recall_id,),
+        ).fetchone()
+        if recall is None:
+            raise NotFound(f"recall {recall_id} does not exist")
+        if not bool(recall["defect_active"]):
+            raise Conflict(
+                f"recall {recall_id} was stopped by revocation; there is "
+                "nothing left to pursue"
+            )
+
+        pick_row = _pick_row(conn, pick_id)
+        if pick_row["customer_id"] != customer_id:
+            raise Conflict(
+                f"pick {pick_id} was not handed to customer {customer_id!r}"
+            )
+        pick_length = int(pick_row["length_mm"])
+        if end_mm > pick_length:
+            raise DomainError(
+                f"disposition end {end_mm} mm exceeds pick length {pick_length} mm"
+            )
+
+        held = _disposed_gaps(conn, pick_id, pick_length)
+        if not _covered(held, start_mm, end_mm):
+            raise Conflict(
+                "the whole interval must still be in the customer's hands; "
+                "part of it was already returned or destroyed"
+            )
+
+        pending_rows = conn.execute(
+            """
+            SELECT start_mm, end_mm FROM recall_segments
+             WHERE recall_id = ? AND pick_id = ? AND customer_id = ?
+               AND status = 'pending'
+             ORDER BY start_mm, end_mm
+            """,
+            (recall_id, pick_id, customer_id),
+        ).fetchall()
+        pending = [(int(r["start_mm"]), int(r["end_mm"])) for r in pending_rows]
+        if not _covered(pending, start_mm, end_mm):
+            raise Conflict(
+                "the whole interval must belong to this recall's pending range"
+            )
+
+        event_id = record_event(conn, "register_disposition")
+        now = utcnow()
+        cur = conn.execute(
+            """
+            INSERT INTO dispositions(recall_id, pick_id, customer_id, kind,
+                                     start_mm, end_mm, created_at, event_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (recall_id, pick_id, customer_id, kind, start_mm, end_mm, now,
+             event_id),
+        )
+        disposition_id = int(cur.lastrowid)
+
+        settled = _settle_overlapping_segments(
+            conn,
+            pick_id=pick_id,
+            customer_id=customer_id,
+            start_mm=start_mm,
+            end_mm=end_mm,
+            status=kind,
+            disposition_id=disposition_id,
+            now=now,
+        )
+        settled_recalls = sorted(
+            {
+                int(r["recall_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT recall_id FROM recall_segments "
+                    "WHERE disposition_id = ?",
+                    (disposition_id,),
+                ).fetchall()
+            }
+        )
+
+        quarantine_item_id = None
+        if kind == "returned":
+            layout = _pick_layout(conn, pick_id)
+            pieces = _local_amounts(layout, start_mm, end_mm)
+            length = end_mm - start_mm
+            cur = conn.execute(
+                """
+                INSERT INTO quarantine_items(disposition_id, pick_id,
+                                             customer_id, length_mm, status,
+                                             created_at, event_id)
+                VALUES (?, ?, ?, ?, 'in_quarantine', ?, ?)
+                """,
+                (disposition_id, pick_id, customer_id, length, now, event_id),
+            )
+            quarantine_item_id = int(cur.lastrowid)
+            position = 0
+            for seq, piece in enumerate(pieces):
+                conn.execute(
+                    """
+                    INSERT INTO quarantine_pieces(item_id, seq, position_mm,
+                                                  origin_roll_id,
+                                                  origin_start_mm, length_mm)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        quarantine_item_id,
+                        seq,
+                        position,
+                        piece["origin_roll_id"],
+                        piece["origin_start_mm"],
+                        piece["length_mm"],
+                    ),
+                )
+                position += piece["length_mm"]
+            if position != length:  # pragma: no cover - defensive
+                raise Conflict("internal error: disposition is not fully covered")
+
+        return {
+            "disposition_id": disposition_id,
+            "recall_id": recall_id,
+            "customer_id": customer_id,
+            "pick_id": pick_id,
+            "kind": kind,
+            "start_mm": start_mm,
+            "end_mm": end_mm,
+            "actor": actor,
+            "created_at": now,
+            "settled_segment_ids": settled,
+            "settled_recall_ids": settled_recalls,
+            "quarantine_item_id": quarantine_item_id,
+            "quarantine_item": (
+                _quarantine_item_json(conn, quarantine_item_id)
+                if quarantine_item_id is not None
+                else None
+            ),
+        }
+
+
+def _item_pieces(conn: sqlite3.Connection, item_id: int) -> tuple[Piece, ...]:
+    rows = conn.execute(
+        """
+        SELECT seq, position_mm, origin_roll_id, origin_start_mm, length_mm
+          FROM quarantine_pieces WHERE item_id = ? ORDER BY seq
+        """,
+        (item_id,),
+    ).fetchall()
+    return tuple(
+        Piece(
+            seq=int(r["seq"]),
+            position_mm=int(r["position_mm"]),
+            origin_roll_id=int(r["origin_roll_id"]),
+            origin_start_mm=int(r["origin_start_mm"]),
+            length_mm=int(r["length_mm"]),
+        )
+        for r in rows
+    )
+
+
+def _material_hits_active_defect(
+    conn: sqlite3.Connection, pieces: Iterable[Piece]
+) -> list[dict]:
+    """Return the active-defect overlaps of already-projected pieces."""
+    hits: list[dict] = []
+    for piece in pieces:
+        rows = conn.execute(
+            """
+            SELECT id, origin_roll_id, start_mm, end_mm
+              FROM defects
+             WHERE origin_roll_id = ? AND active = 1
+               AND start_mm < ? AND end_mm > ?
+             ORDER BY id
+            """,
+            (
+                piece.origin_roll_id,
+                piece.origin_start_mm + piece.length_mm,
+                piece.origin_start_mm,
+            ),
+        ).fetchall()
+        for row in rows:
+            hits.append(
+                {
+                    "defect_id": int(row["id"]),
+                    "origin_roll_id": int(row["origin_roll_id"]),
+                    "defect_start_mm": int(row["start_mm"]),
+                    "defect_end_mm": int(row["end_mm"]),
+                }
+            )
+    return hits
+
+
+def _new_quarantine_item(
+    conn: sqlite3.Connection,
+    *,
+    disposition_id: int | None,
+    parent_item_id: int | None,
+    pick_id: int,
+    customer_id: str,
+    pieces: list[Piece],
+    now: str,
+    event_id: int,
+) -> int:
+    length = sum(p.length_mm for p in pieces)
+    cur = conn.execute(
+        """
+        INSERT INTO quarantine_items(disposition_id, parent_item_id, pick_id,
+                                     customer_id, length_mm, status,
+                                     created_at, event_id)
+        VALUES (?, ?, ?, ?, ?, 'in_quarantine', ?, ?)
+        """,
+        (disposition_id, parent_item_id, pick_id, customer_id, length, now,
+         event_id),
+    )
+    item_id = int(cur.lastrowid)
+    _insert_quarantine_pieces(conn, item_id, pieces)
+    return item_id
+
+
+def _insert_quarantine_pieces(
+    conn: sqlite3.Connection, item_id: int, pieces: Iterable[Piece]
+) -> None:
+    conn.executemany(
+        """
+        INSERT INTO quarantine_pieces(item_id, seq, position_mm,
+                                      origin_roll_id, origin_start_mm, length_mm)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                item_id,
+                p.seq,
+                p.position_mm,
+                p.origin_roll_id,
+                p.origin_start_mm,
+                p.length_mm,
+            )
+            for p in pieces
+        ],
+    )
+
+
+def release_quarantine(
+    conn: sqlite3.Connection,
+    item_id: int,
+    start_mm: int,
+    end_mm: int,
+    inspector: str | None = None,
+) -> dict:
+    """Re-inspect and release one segment of a quarantine item into stock.
+
+    The segment must still be in quarantine and must not hit any active defect
+    at release time.  The released material becomes a normal in-stock roll
+    with its original provenance; the untouched prefix and suffix remain in
+    quarantine as fresh items.
+    """
+    if not _is_int(item_id):
+        raise DomainError("quarantine_item_id must be an integer")
+    start_mm, end_mm = _validate_interval(start_mm, end_mm)
+    if inspector is not None and (
+        not isinstance(inspector, str) or not inspector.strip()
+    ):
+        raise DomainError("inspector must be a non-empty string when provided")
+    if inspector is not None:
+        inspector = inspector.strip()
+
+    with write_tx(conn):
+        item = conn.execute(
+            "SELECT * FROM quarantine_items WHERE id = ?", (item_id,)
+        ).fetchone()
+        if item is None:
+            raise NotFound(f"quarantine item {item_id} does not exist")
+        if item["status"] != "in_quarantine":
+            raise Conflict(f"quarantine item {item_id} is no longer in quarantine")
+        item_length = int(item["length_mm"])
+        if end_mm > item_length:
+            raise DomainError(
+                f"release end {end_mm} mm exceeds quarantine item length "
+                f"{item_length} mm"
+            )
+
+        pieces = _item_pieces(conn, item_id)
+        released_pieces = _slice_pieces(pieces, start_mm, end_mm)
+        if sum(p.length_mm for p in released_pieces) != end_mm - start_mm:
+            raise Conflict("the requested segment is not in quarantine")
+        hits = _material_hits_active_defect(conn, released_pieces)
+        if hits:
+            raise Conflict(
+                "released material hits an active defect: "
+                + ", ".join(
+                    f"defect {h['defect_id']} [{h['defect_start_mm']},"
+                    f"{h['defect_end_mm']})"
+                    for h in hits
+                )
+            )
+
+        event_id = record_event(conn, "release_quarantine")
+        now = utcnow()
+        roll_id = _allocate_roll_ids(conn, 1)[0]
+        _materialize_roll(conn, roll_id, released_pieces, end_mm - start_mm, now)
+        cur = conn.execute(
+            """
+            INSERT INTO releases(quarantine_item_id, start_mm, end_mm, roll_id,
+                                 created_at, event_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (item_id, start_mm, end_mm, roll_id, now, event_id),
+        )
+        release_id = int(cur.lastrowid)
+
+        conn.execute(
+            "UPDATE quarantine_items SET status = 'closed' WHERE id = ?",
+            (item_id,),
+        )
+        remainder_items: list[int] = []
+        for part, lo, hi in (
+            ("prefix", 0, start_mm),
+            ("suffix", end_mm, item_length),
+        ):
+            if lo >= hi:
+                continue
+            remainder_pieces = _slice_pieces(pieces, lo, hi)
+            remainder_id = _new_quarantine_item(
+                conn,
+                disposition_id=(
+                    int(item["disposition_id"])
+                    if item["disposition_id"] is not None
+                    else None
+                ),
+                parent_item_id=item_id,
+                pick_id=int(item["pick_id"]),
+                customer_id=str(item["customer_id"]),
+                pieces=remainder_pieces,
+                now=now,
+                event_id=event_id,
+            )
+            conn.execute(
+                """
+                INSERT INTO release_remainders(release_id, quarantine_item_id, part)
+                VALUES (?, ?, ?)
+                """,
+                (release_id, remainder_id, part),
+            )
+            remainder_items.append(remainder_id)
+
+        return {
+            "release_id": release_id,
+            "quarantine_item_id": item_id,
+            "start_mm": start_mm,
+            "end_mm": end_mm,
+            "length_mm": end_mm - start_mm,
+            "inspector": inspector,
+            "created_at": now,
+            "roll": get_roll(conn, roll_id),
+            "remainder_items": [
+                _quarantine_item_json(conn, rid) for rid in remainder_items
+            ],
+        }

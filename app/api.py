@@ -54,6 +54,30 @@ class RevokeIn(BaseModel):
 class PickIn(BaseModel):
     length_mm: StrictInt = Field(gt=0)
     inspector: str | None = None
+    customer_id: str | None = Field(
+        default=None,
+        description="客户编号；提供时该次交接可被客户召回，缺省仍是普通领料",
+    )
+
+
+class RecallIn(BaseModel):
+    defect_id: StrictInt
+    created_by: str | None = None
+
+
+class DispositionIn(BaseModel):
+    customer_id: str = Field(min_length=1)
+    pick_id: StrictInt
+    start_mm: StrictInt = Field(ge=0, description="交接内坐标，半开区间起点（含）")
+    end_mm: StrictInt = Field(gt=0, description="交接内坐标，半开区间终点（不含）")
+    kind: str = Field(description="returned（实际退回）或 destroyed（客户确认销毁）")
+    actor: str | None = None
+
+
+class ReleaseIn(BaseModel):
+    start_mm: StrictInt = Field(ge=0, description="隔离品内坐标，半开区间起点（含）")
+    end_mm: StrictInt = Field(gt=0, description="隔离品内坐标，半开区间终点（不含）")
+    inspector: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -208,7 +232,7 @@ def create_app(db_path: str = DEFAULT_DB_PATH) -> FastAPI:
 
     @router.post("/picks", status_code=201)
     def pick(body: PickIn, conn=Depends(db)):
-        result = repo.pick(conn, body.length_mm, body.inspector)
+        result = repo.pick(conn, body.length_mm, body.inspector, body.customer_id)
         result = dict(result)
         result["remainders"] = [roll_json(v) for v in result["remainders"]]
         return jsonable_encoder(result)
@@ -222,6 +246,54 @@ def create_app(db_path: str = DEFAULT_DB_PATH) -> FastAPI:
     def list_picks(conn=Depends(db)):
         rows = conn.execute("SELECT * FROM picks ORDER BY id").fetchall()
         return [_pick_json(conn, r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # customer recalls
+    # ------------------------------------------------------------------
+
+    @router.post("/recalls", status_code=201)
+    def create_recall(body: RecallIn, conn=Depends(db)):
+        return repo.create_recall(conn, body.defect_id, body.created_by)
+
+    @router.get("/recalls")
+    def list_recalls(conn=Depends(db)):
+        return repo.list_recalls(conn)
+
+    @router.get("/recalls/{recall_id}")
+    def get_recall(recall_id: int, conn=Depends(db)):
+        return repo.recall_json(conn, recall_id)
+
+    @router.post("/recalls/{recall_id}/dispositions", status_code=201)
+    def register_disposition(recall_id: int, body: DispositionIn, conn=Depends(db)):
+        return repo.register_disposition(
+            conn,
+            recall_id=recall_id,
+            customer_id=body.customer_id,
+            pick_id=body.pick_id,
+            start_mm=body.start_mm,
+            end_mm=body.end_mm,
+            kind=body.kind,
+            actor=body.actor,
+        )
+
+    @router.get("/quarantine")
+    def list_quarantine(
+        status: str | None = Query(None), conn=Depends(db)
+    ):
+        return repo.list_quarantine_items(conn, status)
+
+    @router.get("/quarantine/{item_id}")
+    def get_quarantine(item_id: int, conn=Depends(db)):
+        return repo.get_quarantine_item(conn, item_id)
+
+    @router.post("/quarantine/{item_id}/releases", status_code=201)
+    def release_quarantine(item_id: int, body: ReleaseIn, conn=Depends(db)):
+        result = repo.release_quarantine(
+            conn, item_id, body.start_mm, body.end_mm, body.inspector
+        )
+        result = dict(result)
+        result["roll"] = roll_json(result["roll"])
+        return jsonable_encoder(result)
 
     app.include_router(router)
     return app
@@ -253,6 +325,7 @@ def _pick_json(conn, row) -> dict:
         "start_mm": int(row["start_mm"]),
         "end_mm": int(row["start_mm"]) + int(row["length_mm"]),
         "length_mm": int(row["length_mm"]),
+        "customer_id": row["customer_id"],
         "created_at": row["created_at"],
         "fragments": [
             {

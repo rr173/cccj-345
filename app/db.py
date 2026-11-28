@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS picks (
     source_roll_id INTEGER NOT NULL REFERENCES rolls(id),
     start_mm       INTEGER NOT NULL CHECK (start_mm >= 0),
     length_mm      INTEGER NOT NULL CHECK (length_mm > 0),
+    customer_id    TEXT,
     created_at     TEXT NOT NULL,
     event_id       INTEGER NOT NULL REFERENCES events(id)
 );
@@ -110,6 +111,116 @@ CREATE TABLE IF NOT EXISTS pick_remainders (
 );
 CREATE INDEX IF NOT EXISTS idx_pick_remainders_pick
     ON pick_remainders(pick_id);
+
+-- ------------------------------------------------------------------
+-- Customer recalls
+-- ------------------------------------------------------------------
+
+-- One recall per defect.  The interval and origin are snapshotted so that
+-- later report edits are impossible and the first-notified scope is stable.
+CREATE TABLE IF NOT EXISTS recalls (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    defect_id       INTEGER NOT NULL UNIQUE REFERENCES defects(id),
+    origin_roll_id  INTEGER NOT NULL REFERENCES origins(id),
+    defect_start_mm INTEGER NOT NULL,
+    defect_end_mm   INTEGER NOT NULL,
+    created_by      TEXT,
+    created_at      TEXT NOT NULL,
+    event_id        INTEGER NOT NULL REFERENCES events(id),
+    CHECK (defect_start_mm >= 0 AND defect_end_mm > defect_start_mm)
+);
+
+-- A customer disposition is an immutable fact: either material physically
+-- came back (and becomes quarantine) or the customer confirmed destruction.
+CREATE TABLE IF NOT EXISTS dispositions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    recall_id   INTEGER NOT NULL REFERENCES recalls(id),
+    pick_id     INTEGER NOT NULL REFERENCES picks(id),
+    customer_id TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('returned', 'destroyed')),
+    start_mm    INTEGER NOT NULL,
+    end_mm      INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    event_id    INTEGER NOT NULL REFERENCES events(id),
+    CHECK (start_mm >= 0 AND end_mm > start_mm)
+);
+CREATE INDEX IF NOT EXISTS idx_dispositions_pick
+    ON dispositions(pick_id, start_mm, end_mm);
+
+-- The segments a recall actually pursues.  They come from the first
+-- notification; partial handling splits them while every child keeps the
+-- original notified range in notified_start_mm/notified_end_mm.
+CREATE TABLE IF NOT EXISTS recall_segments (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    recall_id         INTEGER NOT NULL REFERENCES recalls(id),
+    customer_id       TEXT NOT NULL,
+    pick_id           INTEGER NOT NULL REFERENCES picks(id),
+    start_mm          INTEGER NOT NULL CHECK (start_mm >= 0),
+    end_mm            INTEGER NOT NULL CHECK (end_mm > start_mm),
+    notified_start_mm INTEGER NOT NULL,
+    notified_end_mm   INTEGER NOT NULL,
+    status            TEXT NOT NULL
+        CHECK (status IN ('pending', 'returned', 'destroyed', 'stopped')),
+    disposition_id    INTEGER REFERENCES dispositions(id),
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_recall_segments_recall
+    ON recall_segments(recall_id, customer_id, pick_id, start_mm);
+CREATE INDEX IF NOT EXISTS idx_recall_segments_pick
+    ON recall_segments(pick_id, status, start_mm, end_mm);
+
+-- Returned material.  An item has its own zero-based coordinate system; its
+-- pieces remember the origin roll and origin interval, never the customer.
+-- A release closes the source item and materialises the untouched prefix
+-- and suffix as fresh items, so every live item is one coordinate system.
+CREATE TABLE IF NOT EXISTS quarantine_items (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    disposition_id INTEGER REFERENCES dispositions(id),
+    parent_item_id INTEGER REFERENCES quarantine_items(id),
+    pick_id        INTEGER NOT NULL REFERENCES picks(id),
+    customer_id    TEXT NOT NULL,
+    length_mm      INTEGER NOT NULL CHECK (length_mm > 0),
+    status         TEXT NOT NULL CHECK (status IN ('in_quarantine', 'closed')),
+    created_at     TEXT NOT NULL,
+    event_id       INTEGER NOT NULL REFERENCES events(id)
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_items_status
+    ON quarantine_items(status);
+
+CREATE TABLE IF NOT EXISTS quarantine_pieces (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id         INTEGER NOT NULL REFERENCES quarantine_items(id),
+    seq             INTEGER NOT NULL CHECK (seq >= 0),
+    position_mm     INTEGER NOT NULL CHECK (position_mm >= 0),
+    origin_roll_id  INTEGER NOT NULL REFERENCES origins(id),
+    origin_start_mm INTEGER NOT NULL CHECK (origin_start_mm >= 0),
+    length_mm       INTEGER NOT NULL CHECK (length_mm > 0),
+    UNIQUE (item_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_pieces_item
+    ON quarantine_pieces(item_id, seq);
+
+-- A released segment becomes a normal stock roll.  The record, its source
+-- item and the new roll are written in one transaction.
+CREATE TABLE IF NOT EXISTS releases (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    quarantine_item_id INTEGER NOT NULL REFERENCES quarantine_items(id),
+    start_mm           INTEGER NOT NULL CHECK (start_mm >= 0),
+    end_mm             INTEGER NOT NULL,
+    roll_id            INTEGER NOT NULL REFERENCES rolls(id),
+    created_at         TEXT NOT NULL,
+    event_id           INTEGER NOT NULL REFERENCES events(id),
+    CHECK (end_mm > start_mm)
+);
+
+CREATE TABLE IF NOT EXISTS release_remainders (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    release_id         INTEGER NOT NULL REFERENCES releases(id),
+    quarantine_item_id INTEGER NOT NULL REFERENCES quarantine_items(id),
+    part               TEXT NOT NULL CHECK (part IN ('prefix', 'suffix')),
+    UNIQUE (release_id, part)
+);
 
 -- Audit rows and handed-over material are append-only.  Defect intervals and
 -- their origin attribution are also immutable; only revocation is allowed.
@@ -171,6 +282,50 @@ CREATE TRIGGER IF NOT EXISTS trg_defects_no_reactivate
 BEFORE UPDATE OF active ON defects
 WHEN OLD.active = 0 AND NEW.active = 1
 BEGIN SELECT RAISE(ABORT, 'a revoked defect cannot be reactivated'); END;
+
+-- Recall notices, customer dispositions and released material are audit
+-- facts.  A recall's notified scope and a disposition may never be edited or
+-- removed; only the mutable segment status table records progress.
+CREATE TRIGGER IF NOT EXISTS trg_recalls_no_update
+BEFORE UPDATE ON recalls
+BEGIN SELECT RAISE(ABORT, 'recall records are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_recalls_no_delete
+BEFORE DELETE ON recalls
+BEGIN SELECT RAISE(ABORT, 'recall records are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_dispositions_no_update
+BEFORE UPDATE ON dispositions
+BEGIN SELECT RAISE(ABORT, 'dispositions are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_dispositions_no_delete
+BEFORE DELETE ON dispositions
+BEGIN SELECT RAISE(ABORT, 'dispositions are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_quarantine_pieces_no_update
+BEFORE UPDATE ON quarantine_pieces
+BEGIN SELECT RAISE(ABORT, 'quarantine provenance is immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_quarantine_pieces_no_delete
+BEFORE DELETE ON quarantine_pieces
+BEGIN SELECT RAISE(ABORT, 'quarantine pieces are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_quarantine_items_no_delete
+BEFORE DELETE ON quarantine_items
+BEGIN SELECT RAISE(ABORT, 'quarantine items are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_quarantine_items_no_reopen
+BEFORE UPDATE OF status ON quarantine_items
+WHEN OLD.status = 'closed' AND NEW.status = 'in_quarantine'
+BEGIN SELECT RAISE(ABORT, 'a closed quarantine item cannot be reopened'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_releases_no_update
+BEFORE UPDATE ON releases
+BEGIN SELECT RAISE(ABORT, 'release records are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_releases_no_delete
+BEFORE DELETE ON releases
+BEGIN SELECT RAISE(ABORT, 'release records are immutable'); END;
 """
 
 
@@ -202,9 +357,26 @@ def init_db(db_path: str | Path) -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
+        _migrate_pre_recall_picks(conn)
         conn.executescript(SCHEMA)
     finally:
         conn.close()
+
+
+def _migrate_pre_recall_picks(conn: sqlite3.Connection) -> None:
+    """Add ``picks.customer_id`` to a database created before recalls.
+
+    Historical picks were never bound to a customer, so they stay NULL and
+    remain ordinary picks that customer recalls never touch.
+    """
+    has_picks = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'picks'"
+    ).fetchone()
+    if has_picks is None:
+        return
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(picks)")}
+    if "customer_id" not in columns:
+        conn.execute("ALTER TABLE picks ADD COLUMN customer_id TEXT")
 
 
 @contextmanager

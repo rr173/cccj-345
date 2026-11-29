@@ -666,12 +666,18 @@ def _reservation_stock_intervals(
     roll_id: int,
     exclude_work_order_id: int | None = None,
     merge: bool = True,
+    exclude_reservation_ids: Iterable[int] | None = None,
 ) -> list[tuple[int, int]]:
     """Live work-order material expressed in this roll's coordinates.
 
     A reservation is stored as origin fragments; this projects each fragment
     onto the piece that currently carries it.  ``exclude_work_order_id`` lets
     the re-reserve planner treat the order's own current paper as available.
+
+    ``exclude_reservation_ids`` goes one level finer: targeted re-papering of
+    a material-short order releases only the short items' fragments while
+    every other reservation (including the same order's healthy items) stays
+    blocked.
 
     With ``merge=False`` the fragments are reported individually, which is
     what the cut rule needs: a cut point exactly between two reserved spans
@@ -680,8 +686,13 @@ def _reservation_stock_intervals(
     params: list[object] = [roll_id, int(roll_id)]
     extra = ""
     if exclude_work_order_id is not None:
-        extra = " AND wr.work_order_id <> ?"
+        extra = " AND wo.id <> ?"
         params.append(int(exclude_work_order_id))
+    excluded = [int(rid) for rid in (exclude_reservation_ids or [])]
+    if excluded:
+        placeholders = ", ".join("?" for _ in excluded)
+        extra += f" AND wr.id NOT IN ({placeholders})"
+        params.extend(excluded)
     rows = conn.execute(
         f"""
         SELECT p.position_mm       AS position_mm,
@@ -722,9 +733,13 @@ def _reserved_stock_blocks(
     conn: sqlite3.Connection,
     roll_id: int,
     exclude_work_order_id: int | None = None,
+    exclude_reservation_ids: Iterable[int] | None = None,
 ) -> list[tuple[int, int]]:
     return _reservation_stock_intervals(
-        conn, roll_id, exclude_work_order_id=exclude_work_order_id
+        conn,
+        roll_id,
+        exclude_work_order_id=exclude_work_order_id,
+        exclude_reservation_ids=exclude_reservation_ids,
     )
 
 
@@ -732,6 +747,8 @@ def _blocked_stock_intervals(
     conn: sqlite3.Connection,
     roll_id: int,
     pieces: tuple[Piece, ...],
+    exclude_work_order_id: int | None = None,
+    exclude_reservation_ids: Iterable[int] | None = None,
 ) -> list[tuple[int, int]]:
     """Everything ordinary picking may not touch in this stock roll.
 
@@ -740,7 +757,12 @@ def _blocked_stock_intervals(
     """
     return _merge_blocks(
         _defect_stock_blocks(conn, pieces)
-        + _reserved_stock_blocks(conn, roll_id)
+        + _reserved_stock_blocks(
+            conn,
+            roll_id,
+            exclude_work_order_id=exclude_work_order_id,
+            exclude_reservation_ids=exclude_reservation_ids,
+        )
     )
 
 
@@ -1749,11 +1771,25 @@ def release_quarantine(
 
 RESERVED = "reserved"
 BLOCKED = "blocked"
+SHORT = "short"
 PICKED = "picked"
 CANCELLED = "cancelled"
 
 WORK_ORDER_STATUSES = (RESERVED, PICKED, CANCELLED)
 MAX_WORK_ORDER_ITEMS = 12
+
+
+def _short_item_nos(conn: sqlite3.Connection, work_order_id: int) -> list[int]:
+    """Items marked material-short by a posted stocktake, in item order."""
+    rows = conn.execute(
+        """
+        SELECT item_no FROM work_order_short_items
+         WHERE work_order_id = ?
+         ORDER BY item_no
+        """,
+        (work_order_id,),
+    ).fetchall()
+    return [int(r["item_no"]) for r in rows]
 
 
 def _normalize_work_order_no(work_order_no: object) -> str:
@@ -1804,6 +1840,7 @@ def _plan_reservation(
     conn: sqlite3.Connection,
     lengths: list[int],
     exclude_work_order_id: int | None = None,
+    exclude_reservation_ids: Iterable[int] | None = None,
 ) -> list[tuple[int, int, int, int]] | None:
     """Find the lexicographically smallest complete reservation.
 
@@ -1822,7 +1859,11 @@ def _plan_reservation(
     states on that key keeps the complete search cheap even for twelve items.
     Candidate order is roll number, then start, then item order, so the first
     complete assignment reached is the required lexicographic minimum.
+
+    ``exclude_reservation_ids`` lets targeted re-papering release specific
+    reservation fragments while every other reservation stays blocked.
     """
+    excluded_ids = list(exclude_reservation_ids or [])
     roll_rows = conn.execute(
         "SELECT id, length_mm FROM rolls WHERE status = 'in_stock' ORDER BY id"
     ).fetchall()
@@ -1833,7 +1874,10 @@ def _plan_reservation(
         blocks = _merge_blocks(
             _defect_stock_blocks(conn, pieces)
             + _reserved_stock_blocks(
-                conn, roll_id, exclude_work_order_id=exclude_work_order_id
+                conn,
+                roll_id,
+                exclude_work_order_id=exclude_work_order_id,
+                exclude_reservation_ids=excluded_ids,
             )
         )
         for lo, hi in _free_gaps(blocks, int(row["length_mm"])):
@@ -1893,6 +1937,43 @@ def _insert_reservation(
                 (
                     work_order_id,
                     index + 1,
+                    seq,
+                    amount.origin_roll_id,
+                    amount.origin_start_mm,
+                    amount.length_mm,
+                )
+            )
+    if not rows:
+        raise Conflict("internal error: a work-order item has no material")
+    conn.executemany(
+        """
+        INSERT INTO work_order_reservations(
+            work_order_id, item_no, seq, origin_roll_id, origin_start_mm, length_mm)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+
+
+def _insert_item_reservation(
+    conn: sqlite3.Connection,
+    work_order_id: int,
+    item_no: int,
+    plan: list[tuple[int, int, int, int]],
+    rolls_by_id: dict[int, tuple[Piece, ...]],
+) -> None:
+    """Insert one item's planned span (the plan's own index is ignored)."""
+    rows: list[tuple[int, int, int, int, int, int]] = []
+    for roll_id, start, end, _index in plan:
+        pieces = rolls_by_id[roll_id]
+        amounts = _project(pieces, start, end)
+        if sum(a.length_mm for a in amounts) != end - start:
+            raise Conflict("internal error: reservation interval is not covered")
+        for seq, amount in enumerate(amounts):
+            rows.append(
+                (
+                    work_order_id,
+                    item_no,
                     seq,
                     amount.origin_roll_id,
                     amount.origin_start_mm,
@@ -2102,7 +2183,9 @@ def _locate_work_order_items(
         item_no = index + 1
         item_fragments = by_item.get(item_no)
         if not item_fragments:
-            raise Conflict(f"work-order item {item_no} has no reservation")
+            # Material-short items have their reservation removed until they
+            # are re-papered; the caller renders them without a location.
+            continue
         located.append(
             _locate_item_from_fragments(
                 conn, item_no, list(item_fragments), length
@@ -2227,19 +2310,32 @@ def work_order_json(conn: sqlite3.Connection, number: object) -> dict:
 
     ``blocked`` is derived from the currently active defects, so revoking a
     defect makes a still-valid reservation pickable again without any write.
+    ``short`` is derived from the stocktake shortage table: material-short
+    items stay unpickable even after the related defects are revoked, until
+    targeted re-papering replaces the lost paper or the order is cancelled.
     """
     normalized = _normalize_work_order_no(number)
     row = _work_order_row(conn, normalized)
     work_order_id = int(row["id"])
     stored_status = str(row["status"])
     lengths = _work_order_item_lengths(conn, work_order_id)
+    short_items = (
+        _short_item_nos(conn, work_order_id)
+        if stored_status == RESERVED
+        else []
+    )
 
     hits = (
         _blocking_defects(conn, work_order_id)
         if stored_status == RESERVED
         else []
     )
-    status = BLOCKED if hits else stored_status
+    if short_items:
+        status = SHORT
+    elif hits:
+        status = BLOCKED
+    else:
+        status = stored_status
     blocked_by_item: dict[int, list[dict]] = {}
     for hit in hits:
         blocked_by_item.setdefault(int(hit["item_no"]), []).append(hit)
@@ -2255,27 +2351,53 @@ def work_order_json(conn: sqlite3.Connection, number: object) -> dict:
         "cancelled_at": row["cancelled_at"],
         "event_id": int(row["event_id"]),
         "item_count": len(lengths),
+        "short_item_nos": short_items,
     }
 
     if stored_status == RESERVED:
+        # Material-short items have no live reservation until re-papering, so
+        # locate only the items that still hold paper.
+        short_set = set(short_items)
+        lengths_by_item = {i + 1: length for i, length in enumerate(lengths)}
         located = _locate_work_order_items(conn, work_order_id)
+        located_by_item = {item["item_no"]: item for item in located}
         items = []
-        for item in located:
-            item_hits = blocked_by_item.get(item["item_no"], [])
-            items.append(
-                {
-                    "item_no": item["item_no"],
-                    "length_mm": item["length_mm"],
-                    "roll_id": item["roll_id"],
-                    "start_mm": item["start_mm"],
-                    "end_mm": item["end_mm"],
-                    "blocked": bool(item_hits),
-                    "blocking_defects": item_hits,
-                    "fragments": item["fragments"],
-                }
-            )
+        for item_no, item_length in lengths_by_item.items():
+            item_hits = blocked_by_item.get(item_no, [])
+            is_short = item_no in short_set
+            item = located_by_item.get(item_no)
+            if item is None:
+                # A short item: its paper was written off and released.
+                items.append(
+                    {
+                        "item_no": item_no,
+                        "length_mm": item_length,
+                        "roll_id": None,
+                        "start_mm": None,
+                        "end_mm": None,
+                        "blocked": bool(item_hits),
+                        "blocking_defects": item_hits,
+                        "short": is_short,
+                        "fragments": [],
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "item_no": item_no,
+                        "length_mm": item["length_mm"],
+                        "roll_id": item["roll_id"],
+                        "start_mm": item["start_mm"],
+                        "end_mm": item["end_mm"],
+                        "blocked": bool(item_hits),
+                        "blocking_defects": item_hits,
+                        "short": is_short,
+                        "fragments": item["fragments"],
+                    }
+                )
         result["items"] = items
         result["blocked"] = bool(hits)
+        result["short"] = bool(short_items)
         result["handovers"] = []
     elif stored_status == PICKED:
         result["items"] = [
@@ -2283,6 +2405,7 @@ def work_order_json(conn: sqlite3.Connection, number: object) -> dict:
             for i, length in enumerate(lengths)
         ]
         result["blocked"] = False
+        result["short"] = False
         result["handovers"] = _handover_json(conn, work_order_id)
     else:  # cancelled
         result["items"] = [
@@ -2290,6 +2413,7 @@ def work_order_json(conn: sqlite3.Connection, number: object) -> dict:
             for i, length in enumerate(lengths)
         ]
         result["blocked"] = False
+        result["short"] = False
         result["handovers"] = []
     return result
 
@@ -2317,11 +2441,15 @@ def cancel_work_order(conn: sqlite3.Connection, number: object) -> dict:
             )
         if status == CANCELLED:
             raise Conflict(f"work order {normalized!r} is already cancelled")
-        event_id = record_event(conn, "cancel_work_order")
+        record_event(conn, "cancel_work_order")
         now = utcnow()
         work_order_id = int(row["id"])
         conn.execute(
             "DELETE FROM work_order_reservations WHERE work_order_id = ?",
+            (work_order_id,),
+        )
+        conn.execute(
+            "DELETE FROM work_order_short_items WHERE work_order_id = ?",
             (work_order_id,),
         )
         conn.execute(
@@ -2338,11 +2466,21 @@ def cancel_work_order(conn: sqlite3.Connection, number: object) -> dict:
 def re_reserve_work_order(
     conn: sqlite3.Connection, number: object
 ) -> dict:
-    """Try to reserve a blocked (or reserved) order again.
+    """Re-paper a blocked or material-short order.
 
-    The order's own current paper may be reused.  The old reservation is only
-    replaced when the whole order can be reserved again; on any failure it is
-    left exactly as it was.
+    * An order with no short items behaves exactly as before: the whole order
+      may reuse its own current paper and the old reservation is replaced only
+      when the whole order can be planned again.
+    * An order with material-short items keeps every still-valid reservation
+      (its healthy items are not touched at all) and looks for replacement
+      paper only for the short items, under the same selection rules as
+      ordinary planning.  A short item's replacement must come from the same
+      origin roll as the lost material, so material identity is preserved.
+      If any short item cannot be re-papered in one pass, nothing changes.
+
+    Active-defect blocks are judged against the resulting reservations, so a
+    blocking defect still shows the order as blocked after a successful
+    re-papering until it is revoked.
     """
     normalized = _normalize_work_order_no(number)
     with write_tx(conn):
@@ -2355,23 +2493,83 @@ def re_reserve_work_order(
             )
         work_order_id = int(row["id"])
         lengths = _work_order_item_lengths(conn, work_order_id)
+        short_items = _short_item_nos(conn, work_order_id)
+
+        if not short_items:
+            plan = _plan_reservation(
+                conn, lengths, exclude_work_order_id=work_order_id
+            )
+            if plan is None:
+                raise Conflict(
+                    "stock cannot supply the whole work order again; "
+                    "the existing reservation was kept"
+                )
+            record_event(conn, "re_reserve_work_order")
+            now = utcnow()
+            conn.execute(
+                "DELETE FROM work_order_reservations WHERE work_order_id = ?",
+                (work_order_id,),
+            )
+            _insert_reservation(
+                conn, work_order_id, plan, _roll_pieces_snapshot(conn)
+            )
+            conn.execute(
+                "UPDATE work_orders SET updated_at = ? WHERE id = ?",
+                (now, work_order_id),
+            )
+            return work_order_json(conn, normalized)
+
+        # Targeted re-papering.  Release only the short items' fragments;
+        # every healthy item of this order stays reserved and remains blocked
+        # for the planner, as do all reservations of every other order.
+        short_set = set(short_items)
+        released_ids: list[int] = []
+        fragment_rows = conn.execute(
+            """
+            SELECT id, item_no, seq, origin_roll_id, origin_start_mm, length_mm
+              FROM work_order_reservations
+             WHERE work_order_id = ?
+             ORDER BY item_no, seq
+            """,
+            (work_order_id,),
+        ).fetchall()
+        for fr in fragment_rows:
+            if int(fr["item_no"]) in short_set:
+                released_ids.append(int(fr["id"]))
+        short_lengths = [lengths[item_no - 1] for item_no in short_items]
+
+        # One planning pass for every short item under the ordinary selection
+        # rules; any failure leaves the whole reservation exactly as it was.
         plan = _plan_reservation(
-            conn, lengths, exclude_work_order_id=work_order_id
+            conn,
+            short_lengths,
+            exclude_reservation_ids=released_ids,
         )
         if plan is None:
             raise Conflict(
-                "stock cannot supply the whole work order again; "
-                "the existing reservation was kept"
+                "stock cannot re-paper the short item(s) under the current "
+                "selection rules; the existing reservation was kept"
             )
-        event_id = record_event(conn, "re_reserve_work_order")
+
+        record_event(conn, "re_reserve_work_order")
         now = utcnow()
-        conn.execute(
-            "DELETE FROM work_order_reservations WHERE work_order_id = ?",
-            (work_order_id,),
-        )
-        _insert_reservation(
-            conn, work_order_id, plan, _roll_pieces_snapshot(conn)
-        )
+        snapshots = _roll_pieces_snapshot(conn)
+        for item_no, (roll_id, start, end, index) in zip(short_items, plan):
+            conn.execute(
+                """
+                DELETE FROM work_order_reservations
+                 WHERE work_order_id = ? AND item_no = ?
+                """,
+                (work_order_id, item_no),
+            )
+            _insert_item_reservation(
+                conn, work_order_id, item_no, [(roll_id, start, end, 0)], snapshots
+            )
+            conn.execute(
+                "DELETE FROM work_order_short_items "
+                "WHERE work_order_id = ? AND item_no = ?",
+                (work_order_id, item_no),
+            )
         conn.execute(
             "UPDATE work_orders SET updated_at = ? WHERE id = ?",
             (now, work_order_id),
@@ -2401,6 +2599,14 @@ def pick_work_order(
         if status == CANCELLED:
             raise Conflict(f"work order {normalized!r} is cancelled")
         work_order_id = int(row["id"])
+
+        short_items = _short_item_nos(conn, work_order_id)
+        if short_items:
+            raise Conflict(
+                "work order has material-short items and cannot be picked out: "
+                f"item(s) {', '.join(str(i) for i in short_items)}; "
+                "re-paper them with re-reserve first"
+            )
 
         hits = _blocking_defects(conn, work_order_id)
         if hits:
@@ -2551,3 +2757,1146 @@ def _forbid_cuts_inside_reservations(
                     f"cut at {offset} mm falls inside a work-order reservation "
                     f"[{lo}, {hi}) on roll {roll_id}"
                 )
+
+
+# --------------------------------------------------------------------------
+# stocktakes (inventory count / write-off)
+# --------------------------------------------------------------------------
+
+STOCKTAKE_OPEN = "open"
+STOCKTAKE_POSTED = "posted"
+
+
+def _normalize_stocktake_no(stocktake_no: object) -> str:
+    if isinstance(stocktake_no, bool):
+        raise DomainError("stocktake_no must be a non-empty string or integer")
+    if isinstance(stocktake_no, int):
+        return str(stocktake_no)
+    if not isinstance(stocktake_no, str) or not stocktake_no.strip():
+        raise DomainError("stocktake_no must be a non-empty string")
+    return stocktake_no.strip()
+
+
+def _merge_origin_amounts(
+    amounts: Iterable[tuple[int, int, int]],
+) -> list[tuple[int, int, int]]:
+    """Merge overlapping/adjacent ``(origin_id, origin_start, length)`` rows.
+
+    Two rows are joined only when they belong to the same origin and touch.
+    """
+    ordered = sorted(amounts, key=lambda a: (a[0], a[1]))
+    merged: list[list[int]] = []
+    for origin_id, origin_start, length in ordered:
+        origin_end = origin_start + length
+        if (
+            merged
+            and merged[-1][0] == origin_id
+            and merged[-1][1] + merged[-1][2] >= origin_start
+        ):
+            merged[-1][2] = max(merged[-1][1] + merged[-1][2], origin_end) - merged[-1][1]
+            continue
+        merged.append([origin_id, origin_start, length])
+    return [
+        (origin_id, origin_start, length)
+        for origin_id, origin_start, length in merged
+    ]
+
+
+def open_stocktake(
+    conn: sqlite3.Connection, stocktake_no: object, roll_ids: object
+) -> dict:
+    """Open a stocktake and snapshot the chosen in-stock rolls as its baseline.
+
+    The same stocktake number opens at most once.  The warehouse keeps running
+    afterwards; the snapshot stores each roll's pieces and provenance in its
+    own coordinates, so later cuts and joins never invalidate the baseline.
+    """
+    number = _normalize_stocktake_no(stocktake_no)
+    if not isinstance(roll_ids, (list, tuple)) or not roll_ids:
+        raise DomainError("roll_ids must be a non-empty list of roll numbers")
+    ids = list(roll_ids)
+    if any(not _is_int(rid) for rid in ids):
+        raise DomainError("roll numbers must be integers")
+    if len(set(ids)) != len(ids):
+        raise DomainError("a roll can appear only once in a stocktake baseline")
+
+    with write_tx(conn):
+        existing = conn.execute(
+            "SELECT id FROM stocktakes WHERE stocktake_no = ?", (number,)
+        ).fetchone()
+        if existing is not None:
+            raise Conflict(f"stocktake {number!r} already exists")
+        # Validate every roll before writing anything.
+        loaded = [_require_stock_roll(conn, rid) for rid in ids]
+
+        opened_event_id = record_event(conn, "open_stocktake")
+        now = utcnow()
+        cur = conn.execute(
+            """
+            INSERT INTO stocktakes(stocktake_no, status, opened_event_id,
+                                   created_at)
+            VALUES (?, 'open', ?, ?)
+            """,
+            (number, opened_event_id, now),
+        )
+        stocktake_id = int(cur.lastrowid)
+        baseline: list[dict] = []
+        for seq, (rid, (row, pieces)) in enumerate(zip(ids, loaded)):
+            br = conn.execute(
+                """
+                INSERT INTO stocktake_baseline_rolls(
+                    stocktake_id, roll_id, seq, length_mm)
+                VALUES (?, ?, ?, ?)
+                """,
+                (stocktake_id, rid, seq, int(row["length_mm"])),
+            )
+            baseline_roll_id = int(br.lastrowid)
+            for piece in pieces:
+                conn.execute(
+                    """
+                    INSERT INTO stocktake_baseline_pieces(
+                        baseline_roll_id, seq, position_mm, origin_roll_id,
+                        origin_start_mm, length_mm)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        baseline_roll_id,
+                        piece.seq,
+                        piece.position_mm,
+                        piece.origin_roll_id,
+                        piece.origin_start_mm,
+                        piece.length_mm,
+                    ),
+                )
+            baseline.append(
+                {
+                    "baseline_roll_id": baseline_roll_id,
+                    "roll_id": rid,
+                    "seq": seq,
+                    "length_mm": int(row["length_mm"]),
+                    "pieces": [
+                        {
+                            "seq": p.seq,
+                            "position_mm": p.position_mm,
+                            "position_end_mm": p.position_end_mm,
+                            "origin_roll_id": p.origin_roll_id,
+                            "origin_start_mm": p.origin_start_mm,
+                            "origin_end_mm": p.origin_end_mm,
+                            "length_mm": p.length_mm,
+                        }
+                        for p in pieces
+                    ],
+                }
+            )
+        return {
+            "stocktake_id": stocktake_id,
+            "stocktake_no": number,
+            "status": STOCKTAKE_OPEN,
+            "opened_event_id": opened_event_id,
+            "created_at": now,
+            "baseline": baseline,
+        }
+
+
+def _stocktake_row(conn: sqlite3.Connection, number: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM stocktakes WHERE stocktake_no = ?", (number,)
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"stocktake {number!r} does not exist")
+    return row
+
+
+def _baseline_map(conn: sqlite3.Connection, stocktake_id: int) -> dict[int, dict]:
+    rows = conn.execute(
+        """
+        SELECT br.id AS baseline_roll_id, br.roll_id AS roll_id, br.seq AS seq,
+               br.length_mm AS length_mm
+          FROM stocktake_baseline_rolls AS br
+         WHERE br.stocktake_id = ?
+         ORDER BY br.seq
+        """,
+        (stocktake_id,),
+    ).fetchall()
+    result: dict[int, dict] = {}
+    for row in rows:
+        piece_rows = conn.execute(
+            """
+            SELECT seq, position_mm, origin_roll_id, origin_start_mm, length_mm
+              FROM stocktake_baseline_pieces
+             WHERE baseline_roll_id = ?
+             ORDER BY seq
+            """,
+            (int(row["baseline_roll_id"]),),
+        ).fetchall()
+        pieces = tuple(
+            Piece(
+                seq=int(p["seq"]),
+                position_mm=int(p["position_mm"]),
+                origin_roll_id=int(p["origin_roll_id"]),
+                origin_start_mm=int(p["origin_start_mm"]),
+                length_mm=int(p["length_mm"]),
+            )
+            for p in piece_rows
+        )
+        result[int(row["roll_id"])] = {
+            "baseline_roll_id": int(row["baseline_roll_id"]),
+            "roll_id": int(row["roll_id"]),
+            "seq": int(row["seq"]),
+            "length_mm": int(row["length_mm"]),
+            "pieces": pieces,
+        }
+    return result
+
+
+def _parse_reports(
+    reports: object, baseline: dict[int, dict]
+) -> list[tuple[int, int, int]]:
+    """Validate raw report rows against the baseline.
+
+    Returns ``(roll_id, start_mm, end_mm)`` rows in baseline coordinates.
+    Overlap and order are deliberately accepted; the caller normalises them.
+    """
+    if not isinstance(reports, (list, tuple)):
+        raise DomainError("reports must be a list of seen ranges")
+    parsed: list[tuple[int, int, int]] = []
+    for index, item in enumerate(reports):
+        if not isinstance(item, dict):
+            raise DomainError(f"report #{index} must be an object")
+        roll_id = item.get("roll_id")
+        start_mm = item.get("start_mm")
+        end_mm = item.get("end_mm")
+        if not _is_int(roll_id) or not _is_int(start_mm) or not _is_int(end_mm):
+            raise DomainError(
+                f"report #{index}: roll_id, start_mm and end_mm must be integers"
+            )
+        if start_mm < 0 or end_mm <= start_mm:
+            raise DomainError(
+                f"report #{index}: expected a non-empty half-open "
+                "[start_mm, end_mm)"
+            )
+        entry = baseline.get(int(roll_id))
+        if entry is None:
+            raise DomainError(
+                f"report #{index}: roll {roll_id} is not part of this stocktake"
+            )
+        if end_mm > entry["length_mm"]:
+            raise DomainError(
+                f"report #{index}: range [{start_mm}, {end_mm}) exceeds the "
+                f"baseline length {entry['length_mm']} mm of roll {roll_id}"
+            )
+        parsed.append((int(roll_id), int(start_mm), int(end_mm)))
+    return parsed
+
+
+def _report_fingerprint(
+    normalized: dict[int, list[tuple[int, int]]]
+) -> str:
+    """Canonical form of the seen ranges: per roll, merged, baseline order."""
+    parts: list[str] = []
+    for roll_id in sorted(normalized):
+        for lo, hi in normalized[roll_id]:
+            parts.append(f"{roll_id}:{lo}-{hi}")
+    return "|".join(parts)
+
+
+def _baseline_origin_amounts(
+    baseline: dict[int, dict],
+    intervals_by_roll: dict[int, list[tuple[int, int]]],
+) -> list[tuple[int, int, int]]:
+    """Project baseline-coordinate intervals onto origin intervals."""
+    amounts: list[tuple[int, int, int]] = []
+    for roll_id, intervals in intervals_by_roll.items():
+        pieces = baseline[roll_id]["pieces"]
+        for start_mm, end_mm in intervals:
+            for amount in _project(pieces, start_mm, end_mm):
+                amounts.append(
+                    (
+                        amount.origin_roll_id,
+                        amount.origin_start_mm,
+                        amount.length_mm,
+                    )
+                )
+    return _merge_origin_amounts(amounts)
+
+
+def _live_origin_amounts(conn: sqlite3.Connection) -> list[tuple[int, int, int]]:
+    """Every origin interval currently held in stock, merged."""
+    rows = conn.execute(
+        """
+        SELECT origin_roll_id, origin_start_mm, length_mm
+          FROM pieces
+         ORDER BY origin_roll_id, origin_start_mm
+        """
+    ).fetchall()
+    return _merge_origin_amounts(
+        [
+            (int(r["origin_roll_id"]), int(r["origin_start_mm"]), int(r["length_mm"]))
+            for r in rows
+        ]
+    )
+
+
+def _amount_difference(
+    minuend: list[tuple[int, int, int]],
+    subtrahend: list[tuple[int, int, int]],
+) -> list[tuple[int, int, int]]:
+    """Set difference of merged origin-interval lists, keeping origin order."""
+    by_origin: dict[int, list[tuple[int, int]]] = {}
+    for origin_id, origin_start, length in minuend:
+        by_origin.setdefault(origin_id, []).append(
+            (origin_start, origin_start + length)
+        )
+    sub_by_origin: dict[int, list[tuple[int, int]]] = {}
+    for origin_id, origin_start, length in subtrahend:
+        sub_by_origin.setdefault(origin_id, []).append(
+            (origin_start, origin_start + length)
+        )
+    out: list[tuple[int, int, int]] = []
+    for origin_id in sorted(by_origin):
+        remaining = list(by_origin[origin_id])
+        for sub_lo, sub_hi in sub_by_origin.get(origin_id, []):
+            next_remaining: list[tuple[int, int]] = []
+            for lo, hi in remaining:
+                if sub_hi <= lo or sub_lo >= hi:
+                    next_remaining.append((lo, hi))
+                else:
+                    if lo < sub_lo:
+                        next_remaining.append((lo, sub_lo))
+                    if sub_hi < hi:
+                        next_remaining.append((sub_hi, hi))
+            remaining = next_remaining
+        for lo, hi in remaining:
+            out.append((origin_id, lo, hi - lo))
+    return out
+
+
+def _amount_intersection(
+    left: list[tuple[int, int, int]],
+    right: list[tuple[int, int, int]],
+) -> list[tuple[int, int, int]]:
+    right_by_origin: dict[int, list[tuple[int, int]]] = {}
+    for origin_id, origin_start, length in right:
+        right_by_origin.setdefault(origin_id, []).append(
+            (origin_start, origin_start + length)
+        )
+    out: list[tuple[int, int, int]] = []
+    for origin_id, origin_start, length in left:
+        lo, hi = origin_start, origin_start + length
+        for other_lo, other_hi in right_by_origin.get(origin_id, []):
+            inter_lo = max(lo, other_lo)
+            inter_hi = min(hi, other_hi)
+            if inter_hi > inter_lo:
+                out.append((origin_id, inter_lo, inter_hi - inter_lo))
+    return _merge_origin_amounts(out)
+
+
+def _ever_left_amounts(
+    conn: sqlite3.Connection, opened_event_id: int
+) -> list[tuple[int, int, int]]:
+    """Material that left stock at or after this stocktake opened.
+
+    Three audit facts qualify, all of them permanent:
+
+    * an ordinary or work-order pick (even paper later returned through
+      quarantine release does not re-enter this count's scope);
+    * material currently sitting in quarantine;
+    * material an earlier posted stocktake already wrote off.
+    """
+    rows = conn.execute(
+        """
+        SELECT pf.origin_roll_id AS origin_roll_id,
+               pf.origin_start_mm AS origin_start_mm,
+               pf.length_mm AS length_mm
+          FROM pick_fragments AS pf
+          JOIN picks AS p ON p.id = pf.pick_id
+         WHERE p.event_id >= ?
+        """,
+        (opened_event_id,),
+    ).fetchall()
+    amounts: list[tuple[int, int, int]] = [
+        (int(r["origin_roll_id"]), int(r["origin_start_mm"]), int(r["length_mm"]))
+        for r in rows
+    ]
+    quarantine_rows = conn.execute(
+        """
+        SELECT origin_roll_id, origin_start_mm, length_mm
+          FROM quarantine_pieces
+        """
+    ).fetchall()
+    amounts.extend(
+        (
+            int(r["origin_roll_id"]),
+            int(r["origin_start_mm"]),
+            int(r["length_mm"]),
+        )
+        for r in quarantine_rows
+    )
+    variance_rows = conn.execute(
+        """
+        SELECT origin_roll_id, origin_start_mm, length_mm
+          FROM stocktake_variances
+        """
+    ).fetchall()
+    amounts.extend(
+        (
+            int(r["origin_roll_id"]),
+            int(r["origin_start_mm"]),
+            int(r["length_mm"]),
+        )
+        for r in variance_rows
+    )
+    return _merge_origin_amounts(amounts)
+
+
+def _classify_exits(
+    conn: sqlite3.Connection, exited: list[tuple[int, int, int]]
+) -> list[dict]:
+    """Explain why each baseline fragment is no longer in stock.
+
+    Picked material is attributed to its pick; returned material currently in
+    quarantine (including quarantine-restocked paper later sent back again) is
+    attributed to the quarantine item.  Anything else is material an earlier
+    stocktake already wrote off or that otherwise vanished from stock.
+    """
+    result: list[dict] = []
+    for origin_id, origin_start, length in exited:
+        origin_end = origin_start + length
+        pick_rows = conn.execute(
+            """
+            SELECT pf.pick_id AS pick_id,
+                   pf.origin_start_mm AS origin_start_mm,
+                   pf.length_mm AS length_mm
+              FROM pick_fragments AS pf
+             WHERE pf.origin_roll_id = ?
+               AND pf.origin_start_mm < ?
+               AND pf.origin_start_mm + pf.length_mm > ?
+             ORDER BY pf.pick_id
+            """,
+            (origin_id, origin_end, origin_start),
+        ).fetchall()
+        picks: list[dict] = []
+        for row in pick_rows:
+            lo = max(origin_start, int(row["origin_start_mm"]))
+            hi = min(origin_end, int(row["origin_start_mm"]) + int(row["length_mm"]))
+            if hi > lo:
+                picks.append(
+                    {
+                        "pick_id": int(row["pick_id"]),
+                        "origin_start_mm": lo,
+                        "origin_end_mm": hi,
+                        "length_mm": hi - lo,
+                    }
+                )
+        quarantine_rows = conn.execute(
+            """
+            SELECT qp.item_id AS item_id,
+                   qp.origin_start_mm AS origin_start_mm,
+                   qp.length_mm AS length_mm
+              FROM quarantine_pieces AS qp
+             WHERE qp.origin_roll_id = ?
+               AND qp.origin_start_mm < ?
+               AND qp.origin_start_mm + qp.length_mm > ?
+             ORDER BY qp.item_id
+            """,
+            (origin_id, origin_end, origin_start),
+        ).fetchall()
+        quarantine: list[dict] = []
+        for row in quarantine_rows:
+            lo = max(origin_start, int(row["origin_start_mm"]))
+            hi = min(origin_end, int(row["origin_start_mm"]) + int(row["length_mm"]))
+            if hi > lo:
+                quarantine.append(
+                    {
+                        "quarantine_item_id": int(row["item_id"]),
+                        "origin_start_mm": lo,
+                        "origin_end_mm": hi,
+                        "length_mm": hi - lo,
+                    }
+                )
+        result.append(
+            {
+                "origin_roll_id": origin_id,
+                "origin_start_mm": origin_start,
+                "origin_end_mm": origin_end,
+                "length_mm": length,
+                "picks": picks,
+                "quarantine_items": quarantine,
+                "reason": (
+                    "picked"
+                    if picks and not quarantine
+                    else "quarantine"
+                    if quarantine and not picks
+                    else "picked_and_quarantine"
+                    if picks
+                    else "already_gone"
+                ),
+            }
+        )
+    return result
+
+
+def _consume_and_rewrite_rolls(
+    conn: sqlite3.Connection,
+    removal: list[tuple[int, int, int]],
+    now: str,
+) -> dict:
+    """Remove the given origin material from the rolls that currently hold it.
+
+    Each touched stock roll is consumed and its surviving pieces become fresh
+    numbered rolls: one number per contiguous remainder, in the original
+    order and with full provenance.  A gap is never bridged into one roll.
+    Removal intervals that span several current rolls are handled per roll.
+    """
+    removal_by_origin: dict[int, list[tuple[int, int]]] = {}
+    for origin_id, origin_start, length in removal:
+        removal_by_origin.setdefault(origin_id, []).append(
+            (origin_start, origin_start + length)
+        )
+
+    candidate_rows = conn.execute(
+        """
+        SELECT DISTINCT roll_id FROM pieces
+         WHERE origin_roll_id IN (%s)
+         ORDER BY roll_id
+        """
+        % ", ".join("?" for _ in removal_by_origin),
+        tuple(removal_by_origin),
+    ).fetchall()
+    affected_rolls: list[dict] = []
+    affected_seq = 0
+    for candidate in candidate_rows:
+        roll_id = int(candidate["roll_id"])
+        stock_row, pieces = _require_stock_roll(conn, roll_id)
+        cut_blocks: list[tuple[int, int]] = []
+        for piece in pieces:
+            for rem_lo, rem_hi in removal_by_origin.get(piece.origin_roll_id, []):
+                if rem_hi <= piece.origin_start_mm or rem_lo >= piece.origin_end_mm:
+                    continue
+                lo = piece.position_mm + max(0, rem_lo - piece.origin_start_mm)
+                hi = piece.position_mm + min(
+                    piece.length_mm, rem_hi - piece.origin_start_mm
+                )
+                if hi > lo:
+                    cut_blocks.append((lo, hi))
+        if not cut_blocks:
+            continue
+        cut_blocks = _merge_blocks(cut_blocks)
+        roll_length = int(stock_row["length_mm"])
+        survivors: list[tuple[int, int]] = _free_gaps(cut_blocks, roll_length)
+
+        affected_rolls.append(
+            {
+                "roll_id": roll_id,
+                "kind": "consumed",
+                "seq": affected_seq,
+                "length_mm": roll_length,
+                "pieces": list(pieces),
+            }
+        )
+        affected_seq += 1
+        _consume_roll(conn, roll_id, "stocktake_write_off", now)
+
+        for lo, hi in survivors:
+            remainder_pieces = _slice_pieces(pieces, lo, hi)
+            if not remainder_pieces:
+                continue
+            new_id = _allocate_roll_ids(conn, 1)[0]
+            _materialize_roll(conn, new_id, remainder_pieces, hi - lo, now)
+            view = get_roll(conn, new_id)
+            affected_rolls.append(
+                {
+                    "roll_id": new_id,
+                    "kind": "remainder",
+                    "seq": affected_seq,
+                    "length_mm": hi - lo,
+                    "pieces": list(view.pieces),
+                }
+            )
+            affected_seq += 1
+    return affected_rolls
+
+
+def _live_reservation_fragments(
+    conn: sqlite3.Connection, origin_filter: set[int] | None = None
+) -> list[sqlite3.Row]:
+    sql = (
+        """
+        SELECT wr.id AS reservation_id, wr.work_order_id AS work_order_id,
+               wo.work_order_no AS work_order_no, wr.item_no AS item_no,
+               wr.seq AS seq, wr.origin_roll_id AS origin_roll_id,
+               wr.origin_start_mm AS origin_start_mm, wr.length_mm AS length_mm
+          FROM work_order_reservations AS wr
+          JOIN work_orders AS wo
+            ON wo.id = wr.work_order_id AND wo.status = 'reserved'
+         ORDER BY wr.work_order_id, wr.item_no, wr.seq
+        """
+    )
+    rows = conn.execute(sql).fetchall()
+    if origin_filter is None:
+        return rows
+    return [r for r in rows if int(r["origin_roll_id"]) in origin_filter]
+
+
+def post_stocktake(
+    conn: sqlite3.Connection, stocktake_no: object, reports: object
+) -> dict:
+    """Settle a stocktake against its baseline, atomically.
+
+    The reported ranges are normalised (overlap and order do not matter) and
+    validated against the frozen baseline.  Baseline material that left the
+    warehouse after opening is excluded from the count; everything else is
+    split into physically seen and physically missing.  Missing material is
+    deducted from whichever rolls currently hold it, work-order reservations
+    hit by a loss are marked short and their surviving paper is released, and
+    the whole settlement -- voucher, stock changes and work-order changes --
+    commits in one transaction.
+
+    Retrying with the same effective seen ranges returns the stored result
+    without touching stock again; a different report after posting is rejected.
+    """
+    number = _normalize_stocktake_no(stocktake_no)
+    with write_tx(conn):
+        row = _stocktake_row(conn, number)
+        stocktake_id = int(row["id"])
+        baseline = _baseline_map(conn, stocktake_id)
+        raw = _parse_reports(reports, baseline)
+
+        normalized: dict[int, list[tuple[int, int]]] = {}
+        for roll_id, lo, hi in raw:
+            normalized.setdefault(roll_id, []).append((lo, hi))
+        for roll_id in list(normalized):
+            normalized[roll_id] = _merge_blocks(normalized[roll_id])
+        fingerprint = _report_fingerprint(normalized)
+
+        if str(row["status"]) == STOCKTAKE_POSTED:
+            if row["request_fingerprint"] != fingerprint:
+                raise Conflict(
+                    f"stocktake {number!r} is already posted; a different "
+                    "report cannot change it"
+                )
+            return stocktake_json(conn, number)
+
+        # Baseline scope in origin coordinates.
+        baseline_intervals = {
+            roll_id: [(0, entry["length_mm"])]
+            for roll_id, entry in baseline.items()
+        }
+        scope_amounts = _baseline_origin_amounts(baseline, baseline_intervals)
+        seen_amounts = _baseline_origin_amounts(baseline, normalized)
+        live_amounts = _live_origin_amounts(conn)
+        ever_left = _ever_left_amounts(conn, int(row["opened_event_id"]))
+
+        in_scope_live = _amount_difference(
+            _amount_intersection(scope_amounts, live_amounts), ever_left
+        )
+        excluded_amounts = _amount_difference(scope_amounts, in_scope_live)
+        missing_amounts = _amount_difference(in_scope_live, seen_amounts)
+        # The seen ranges may include material that has since left; only the
+        # part still in scope and in stock counts as physically seen now.
+        seen_live_amounts = _amount_intersection(seen_amounts, in_scope_live)
+
+        # Sanity: seen + missing + excluded must reconstruct the whole scope.
+        if _merge_origin_amounts(
+            seen_live_amounts + missing_amounts + excluded_amounts
+        ) != scope_amounts:
+            raise Conflict(
+                "internal error: stocktake settlement does not cover the baseline"
+            )
+
+        event_id = record_event(conn, "post_stocktake")
+        now = utcnow()
+
+        # ------------------------------------------------------------
+        # stock deduction, driven purely by origin material identity
+        # ------------------------------------------------------------
+        rewrite = _consume_and_rewrite_rolls(conn, missing_amounts, now)
+        affected_rolls = rewrite
+
+        # ------------------------------------------------------------
+        # work-order reservations hit by the loss
+        # ------------------------------------------------------------
+        missing_by_origin: dict[int, list[tuple[int, int]]] = {}
+        for origin_id, origin_start, length in missing_amounts:
+            missing_by_origin.setdefault(origin_id, []).append(
+                (origin_start, origin_start + length)
+            )
+        # First identify every item that loses any fragment.  This scan only
+        # reads fragments of the origins actually written off, but the second
+        # pass below loads the whole affected item (a cross-joint reservation
+        # can keep an intact fragment on another origin).
+        candidate_rows = _live_reservation_fragments(
+            conn, set(missing_by_origin) or None
+        )
+        affected_item_keys: set[tuple[int, int]] = set()
+        for fragment in candidate_rows:
+            origin_id = int(fragment["origin_roll_id"])
+            frag_lo = int(fragment["origin_start_mm"])
+            frag_hi = frag_lo + int(fragment["length_mm"])
+            if any(
+                miss_lo < frag_hi and miss_hi > frag_lo
+                for miss_lo, miss_hi in missing_by_origin.get(origin_id, [])
+            ):
+                affected_item_keys.add(
+                    (int(fragment["work_order_id"]), int(fragment["item_no"]))
+                )
+        reservation_rows = [
+            fragment
+            for fragment in _live_reservation_fragments(conn, None)
+            if (
+                int(fragment["work_order_id"]),
+                int(fragment["item_no"]),
+            )
+            in affected_item_keys
+        ]
+
+        changes_by_item: dict[tuple[int, int], dict] = {}
+        for fragment in reservation_rows:
+            key = (
+                int(fragment["work_order_id"]),
+                int(fragment["item_no"]),
+            )
+            origin_id = int(fragment["origin_roll_id"])
+            frag_lo = int(fragment["origin_start_mm"])
+            frag_hi = frag_lo + int(fragment["length_mm"])
+            missing_intervals = missing_by_origin.get(origin_id, [])
+            change = changes_by_item.setdefault(
+                key,
+                {
+                    "work_order_id": int(fragment["work_order_id"]),
+                    "work_order_no": str(fragment["work_order_no"]),
+                    "item_no": int(fragment["item_no"]),
+                    "lost": [],
+                    "released": [],
+                },
+            )
+
+            lost_parts: list[tuple[int, int]] = []
+            surviving = [(frag_lo, frag_hi)]
+            for miss_lo, miss_hi in missing_intervals:
+                inter_lo = max(frag_lo, miss_lo)
+                inter_hi = min(frag_hi, miss_hi)
+                if inter_hi > inter_lo:
+                    lost_parts.append((inter_lo, inter_hi))
+                next_surviving: list[tuple[int, int]] = []
+                for lo, hi in surviving:
+                    if miss_hi <= lo or miss_lo >= hi:
+                        next_surviving.append((lo, hi))
+                    else:
+                        if lo < miss_lo:
+                            next_surviving.append((lo, miss_lo))
+                        if miss_hi < hi:
+                            next_surviving.append((miss_hi, hi))
+                surviving = next_surviving
+            for lo, hi in _merge_blocks(lost_parts):
+                change["lost"].append((origin_id, lo, hi - lo))
+            for lo, hi in surviving:
+                change["released"].append((origin_id, lo, hi - lo))
+
+        work_order_changes: list[dict] = []
+        change_seq = 0
+        for (work_order_id, item_no), change in sorted(changes_by_item.items()):
+            lost = _merge_origin_amounts(change["lost"])
+            released = _merge_origin_amounts(change["released"])
+            cur = conn.execute(
+                """
+                INSERT INTO stocktake_work_order_changes(
+                    stocktake_id, work_order_id, work_order_no, item_no,
+                    length_mm, seq)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    stocktake_id,
+                    work_order_id,
+                    change["work_order_no"],
+                    item_no,
+                    int(
+                        conn.execute(
+                            "SELECT length_mm FROM work_order_items "
+                            "WHERE work_order_id = ? AND item_no = ?",
+                            (work_order_id, item_no),
+                        ).fetchone()["length_mm"]
+                    ),
+                    change_seq,
+                ),
+            )
+            change_id = int(cur.lastrowid)
+            fragment_seq = 0
+            for kind, fragments in (("lost", lost), ("released", released)):
+                for origin_id, origin_start, length in fragments:
+                    conn.execute(
+                        """
+                        INSERT INTO stocktake_wo_change_fragments(
+                            change_id, kind, seq, origin_roll_id,
+                            origin_start_mm, length_mm)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (change_id, kind, fragment_seq, origin_id,
+                         origin_start, length),
+                    )
+                    fragment_seq += 1
+            # Release this item's whole reservation: its surviving paper goes
+            # back to ordinary stock, the lost part is already deducted.
+            conn.execute(
+                """
+                DELETE FROM work_order_reservations
+                 WHERE work_order_id = ? AND item_no = ?
+                """,
+                (work_order_id, item_no),
+            )
+            conn.execute(
+                """
+                INSERT INTO work_order_short_items(
+                    work_order_id, item_no, stocktake_id, marked_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (work_order_id, item_no, stocktake_id, now),
+            )
+            conn.execute(
+                "UPDATE work_orders SET updated_at = ? WHERE id = ?",
+                (now, work_order_id),
+            )
+            work_order_changes.append(
+                {
+                    "work_order_id": work_order_id,
+                    "work_order_no": change["work_order_no"],
+                    "item_no": item_no,
+                    "lost": [
+                        {
+                            "origin_roll_id": o,
+                            "origin_start_mm": s,
+                            "origin_end_mm": s + l,
+                            "length_mm": l,
+                        }
+                        for o, s, l in lost
+                    ],
+                    "released": [
+                        {
+                            "origin_roll_id": o,
+                            "origin_start_mm": s,
+                            "origin_end_mm": s + l,
+                            "length_mm": l,
+                        }
+                        for o, s, l in released
+                    ],
+                    "seq": change_seq,
+                }
+            )
+            change_seq += 1
+
+        # ------------------------------------------------------------
+        # persist the immutable settlement record
+        # ------------------------------------------------------------
+        report_seq = 0
+        for roll_id in sorted(normalized):
+            entry = baseline[roll_id]
+            for lo, hi in normalized[roll_id]:
+                conn.execute(
+                    """
+                    INSERT INTO stocktake_reports(
+                        stocktake_id, baseline_roll_id, seq, start_mm, end_mm)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (stocktake_id, entry["baseline_roll_id"], report_seq, lo, hi),
+                )
+                report_seq += 1
+        for seq, (origin_id, origin_start, length) in enumerate(missing_amounts):
+            conn.execute(
+                """
+                INSERT INTO stocktake_variances(
+                    stocktake_id, seq, origin_roll_id, origin_start_mm, length_mm)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (stocktake_id, seq, origin_id, origin_start, length),
+            )
+        for kind, amounts in (
+            ("seen", seen_live_amounts),
+            ("excluded", excluded_amounts),
+        ):
+            for seq, (origin_id, origin_start, length) in enumerate(amounts):
+                conn.execute(
+                    """
+                    INSERT INTO stocktake_settlement_amounts(
+                        stocktake_id, kind, seq, origin_roll_id,
+                        origin_start_mm, length_mm)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (stocktake_id, kind, seq, origin_id, origin_start, length),
+                )
+        for entry in affected_rolls:
+            cur = conn.execute(
+                """
+                INSERT INTO stocktake_affected_rolls(
+                    stocktake_id, roll_id, kind, seq, length_mm)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    stocktake_id,
+                    entry["roll_id"],
+                    entry["kind"],
+                    entry["seq"],
+                    entry["length_mm"],
+                ),
+            )
+            affected_id = int(cur.lastrowid)
+            for piece in entry["pieces"]:
+                conn.execute(
+                    """
+                    INSERT INTO stocktake_affected_roll_pieces(
+                        affected_roll_id, seq, position_mm, origin_roll_id,
+                        origin_start_mm, length_mm)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        affected_id,
+                        piece.seq,
+                        piece.position_mm,
+                        piece.origin_roll_id,
+                        piece.origin_start_mm,
+                        piece.length_mm,
+                    ),
+                )
+
+        conn.execute(
+            """
+            UPDATE stocktakes
+               SET status = 'posted', posted_event_id = ?,
+                   request_fingerprint = ?, posted_at = ?
+             WHERE id = ?
+            """,
+            (event_id, fingerprint, now, stocktake_id),
+        )
+        return stocktake_json(conn, number)
+
+
+def stocktake_json(conn: sqlite3.Connection, number: object) -> dict:
+    """Return the full, queryable settlement of a stocktake."""
+    normalized_no = _normalize_stocktake_no(number)
+    row = _stocktake_row(conn, normalized_no)
+    stocktake_id = int(row["id"])
+    baseline = _baseline_map(conn, stocktake_id)
+
+    baseline_json = []
+    for roll_id in sorted(baseline, key=lambda r: baseline[r]["seq"]):
+        entry = baseline[roll_id]
+        baseline_json.append(
+            {
+                "baseline_roll_id": entry["baseline_roll_id"],
+                "roll_id": roll_id,
+                "seq": entry["seq"],
+                "length_mm": entry["length_mm"],
+                "pieces": [
+                    {
+                        "seq": p.seq,
+                        "position_mm": p.position_mm,
+                        "position_end_mm": p.position_end_mm,
+                        "origin_roll_id": p.origin_roll_id,
+                        "origin_start_mm": p.origin_start_mm,
+                        "origin_end_mm": p.origin_end_mm,
+                        "length_mm": p.length_mm,
+                    }
+                    for p in entry["pieces"]
+                ],
+            }
+        )
+
+    report_rows = conn.execute(
+        """
+        SELECT br.roll_id AS roll_id, r.start_mm AS start_mm, r.end_mm AS end_mm
+          FROM stocktake_reports AS r
+          JOIN stocktake_baseline_rolls AS br
+            ON br.id = r.baseline_roll_id
+         WHERE r.stocktake_id = ?
+         ORDER BY r.seq
+        """,
+        (stocktake_id,),
+    ).fetchall()
+    reports = [
+        {
+            "roll_id": int(r["roll_id"]),
+            "start_mm": int(r["start_mm"]),
+            "end_mm": int(r["end_mm"]),
+        }
+        for r in report_rows
+    ]
+    variances = [
+        {
+            "seq": int(r["seq"]),
+            "origin_roll_id": int(r["origin_roll_id"]),
+            "origin_start_mm": int(r["origin_start_mm"]),
+            "origin_end_mm": int(r["origin_start_mm"]) + int(r["length_mm"]),
+            "length_mm": int(r["length_mm"]),
+        }
+        for r in conn.execute(
+            """
+            SELECT seq, origin_roll_id, origin_start_mm, length_mm
+              FROM stocktake_variances
+             WHERE stocktake_id = ?
+             ORDER BY seq
+            """,
+            (stocktake_id,),
+        ).fetchall()
+    ]
+
+    affected_rows = conn.execute(
+        """
+        SELECT id, roll_id, kind, seq, length_mm
+          FROM stocktake_affected_rolls
+         WHERE stocktake_id = ?
+         ORDER BY seq
+        """,
+        (stocktake_id,),
+    ).fetchall()
+    affected_rolls = []
+    for ar in affected_rows:
+        piece_rows = conn.execute(
+            """
+            SELECT seq, position_mm, origin_roll_id, origin_start_mm, length_mm
+              FROM stocktake_affected_roll_pieces
+             WHERE affected_roll_id = ?
+             ORDER BY seq
+            """,
+            (int(ar["id"]),),
+        ).fetchall()
+        affected_rolls.append(
+            {
+                "roll_id": int(ar["roll_id"]),
+                "kind": str(ar["kind"]),
+                "seq": int(ar["seq"]),
+                "length_mm": int(ar["length_mm"]),
+                "pieces": [
+                    {
+                        "seq": int(p["seq"]),
+                        "position_mm": int(p["position_mm"]),
+                        "position_end_mm": int(p["position_mm"])
+                        + int(p["length_mm"]),
+                        "origin_roll_id": int(p["origin_roll_id"]),
+                        "origin_start_mm": int(p["origin_start_mm"]),
+                        "origin_end_mm": int(p["origin_start_mm"])
+                        + int(p["length_mm"]),
+                        "length_mm": int(p["length_mm"]),
+                    }
+                    for p in piece_rows
+                ],
+            }
+        )
+
+    change_rows = conn.execute(
+        """
+        SELECT id, work_order_id, work_order_no, item_no, length_mm, seq
+          FROM stocktake_work_order_changes
+         WHERE stocktake_id = ?
+         ORDER BY seq
+        """,
+        (stocktake_id,),
+    ).fetchall()
+    work_order_changes = []
+    for cr in change_rows:
+        fragment_rows = conn.execute(
+            """
+            SELECT kind, seq, origin_roll_id, origin_start_mm, length_mm
+              FROM stocktake_wo_change_fragments
+             WHERE change_id = ?
+             ORDER BY kind, seq
+            """,
+            (int(cr["id"]),),
+        ).fetchall()
+        fragments = {"lost": [], "released": []}
+        for fr in fragment_rows:
+            fragments[str(fr["kind"])].append(
+                {
+                    "seq": int(fr["seq"]),
+                    "origin_roll_id": int(fr["origin_roll_id"]),
+                    "origin_start_mm": int(fr["origin_start_mm"]),
+                    "origin_end_mm": int(fr["origin_start_mm"])
+                    + int(fr["length_mm"]),
+                    "length_mm": int(fr["length_mm"]),
+                }
+            )
+        work_order_changes.append(
+            {
+                "seq": int(cr["seq"]),
+                "work_order_id": int(cr["work_order_id"]),
+                "work_order_no": str(cr["work_order_no"]),
+                "item_no": int(cr["item_no"]),
+                "length_mm": int(cr["length_mm"]),
+                "lost": fragments["lost"],
+                "released": fragments["released"],
+            }
+        )
+
+    result: dict = {
+        "stocktake_id": stocktake_id,
+        "stocktake_no": normalized_no,
+        "status": str(row["status"]),
+        "opened_event_id": int(row["opened_event_id"]),
+        "posted_event_id": row["posted_event_id"],
+        "created_at": row["created_at"],
+        "posted_at": row["posted_at"],
+        "request_fingerprint": row["request_fingerprint"],
+        "baseline": baseline_json,
+        "reports": reports,
+    }
+    if str(row["status"]) == STOCKTAKE_POSTED:
+        amount_rows = conn.execute(
+            """
+            SELECT kind, seq, origin_roll_id, origin_start_mm, length_mm
+              FROM stocktake_settlement_amounts
+             WHERE stocktake_id = ?
+             ORDER BY kind, seq
+            """,
+            (stocktake_id,),
+        ).fetchall()
+        seen_stored: list[tuple[int, int, int]] = []
+        excluded_stored: list[tuple[int, int, int]] = []
+        for ar in amount_rows:
+            triple = (
+                int(ar["origin_roll_id"]),
+                int(ar["origin_start_mm"]),
+                int(ar["length_mm"]),
+            )
+            if str(ar["kind"]) == "seen":
+                seen_stored.append(triple)
+            else:
+                excluded_stored.append(triple)
+
+        def amount_json(rows: list[tuple[int, int, int]]) -> list[dict]:
+            return [
+                {
+                    "origin_roll_id": o,
+                    "origin_start_mm": s,
+                    "origin_end_mm": s + l,
+                    "length_mm": l,
+                }
+                for o, s, l in rows
+            ]
+
+        result["settlement"] = {
+            "variance_voucher": variances,
+            "seen": amount_json(seen_stored),
+            "excluded": _classify_exits(conn, excluded_stored),
+            "missing": amount_json(
+                [
+                    (
+                        v["origin_roll_id"],
+                        v["origin_start_mm"],
+                        v["length_mm"],
+                    )
+                    for v in variances
+                ]
+            ),
+            "affected_rolls": affected_rolls,
+            "remainder_rolls": [
+                roll for roll in affected_rolls if roll["kind"] == "remainder"
+            ],
+            "work_order_changes": work_order_changes,
+            "event_id": int(row["posted_event_id"]),
+        }
+    return result
+
+
+def list_stocktakes(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT stocktake_no FROM stocktakes ORDER BY id"
+    ).fetchall()
+    return [stocktake_json(conn, r["stocktake_no"]) for r in rows]

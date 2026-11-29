@@ -50,6 +50,17 @@ python3 -m venv .venv
   预留期间普通领料、切卷、拼接照常进行；预留以**原卷片段**记录，所以卷号或段坐标
   变化后仍能定位同一段实物。工单可被查询、取消；命中有效缺陷时显示为 `blocked`
   并保留原预留；开工时**一次领齐**整单，任一项被阻塞则一项都不领出。
+- **盘点核销（stocktake）**：库管用自定盘点号和一组**开盘时在库**的卷号开盘，
+  取得各卷长度与原卷出处作为**底稿**；同一盘点号只能开盘一次，仓库不停仓，开盘后
+  切分/拼接/领料照常。提交时按**底稿卷号 + 卷内半开毫米区间**上报全部实见范围，
+  允许漏报整卷、区间重叠或乱序，越出底稿的上报被拒绝。结算一律以**底稿坐标（原卷
+  片段）**进行：开盘后已退出本轮的纸（被领出、已由另一轮盘点核销、或领出后经隔离
+  放行重新入库的同一块纸）先剔除，其余按上报分为实见与实物缺失。缺失从其**实际所在
+  卷**扣减，每段连续余料单独编号、保持顺序与出处、不跨缺口合卷。缺失若碰到待领工单
+  的某项预留，该项标为缺料（`short`）并释放该项仍存的纸，同单其他项与其他工单的
+  预留不变；缺料工单不能领出（即使撤销相关缺陷），重新备料只为缺料项按现有选料规则
+  一次补齐，失败保持原状。过账一次生效（差异凭证、库存扣减、工单变化同一事务），
+  结果按盘点号可查；等价实见范围重试返回原结果且不再次扣库，过账后改报被拒绝。
 
 ## 核心规则如何落实
 
@@ -87,6 +98,19 @@ python3 -m venv .venv
 | 开工一次领齐、任一阻塞则不领 | `POST /work-orders/{no}/pick` 先校验无有效缺陷命中，再逐项作为普通内部领料（`customer_id=NULL`）落库；整单失败则整事务回滚。 |
 | 工单领料不重复交接 | 同一工单 `status` 变为 `picked`，再次领出返回 409；`work_order_handovers.pick_id` 唯一且不可改写。 |
 | 工单操作与库存/质检并发一致 | 所有工单写操作都在 `BEGIN IMMEDIATE` 中完成，缺陷登记、领料、切拼与工单操作串行化；失败请求整体回滚。 |
+| 同一盘点号只开盘一次 | `stocktakes.stocktake_no` 唯一；重复开盘返回 409。底稿冻结在 `stocktake_baseline_rolls/pieces`，卷号之后被消耗也不影响按底稿坐标结算。 |
+| 切拼不改变盘点范围、按底稿坐标结算 | 底稿与上报都存原卷片段；结算用原卷 `(原卷号, 原卷区间)` 集合运算，开盘后的切分/拼接只重排片段，同一块纸不会退出范围。 |
+| 退出本轮的纸先剔除、缺失只扣仍在范围的纸 | 以开盘事件为界，合并开盘后的领料片段、当前隔离片段、历轮差异凭证得到「已退出」集合；底稿 ∩ 当前在库 − 已退出 = 在本轮范围，再按上报求实见/缺失。领出后经隔离放行重新入库的同一块纸仍在「已退出」中。 |
+| 开盘后入库的物料不参与盘点 | 结算只在底稿原卷片段内进行，新入库卷不在任何结算区间中。 |
+| 越出底稿的上报被拒绝、重叠乱序可接受 | 上报逐段校验卷号属于本底稿且 `[start,end)` 不超过该底稿卷长度；提交时按卷合并重叠区间，规范化成指纹，重叠与乱序不影响结果。 |
+| 缺失从实际所在卷扣减、余料不跨缺口合卷 | 差异按原卷区间合并后，投影到当前持有这些原卷材料的在库卷，逐卷把扣减区间转成卷内阻塞段，源卷置 `consumed`，每个连续空隙各成一个保留出处的新编号卷。 |
+| 缺料项释放仍存的纸、其他预留原样保留 | 命中缺失的工单**整项**预留被删除（缺失部分已扣库，仍存部分回到普通库存），仅该项写入 `work_order_short_items`；同单其他项与其他工单的预留片段不触碰。跨粘接处预留的完好片段也会被释放并记入结算。 |
+| 缺料工单不能领出、撤销缺陷也不恢复 | 工单状态由缺料表实时推导为 `short`，`pick` 在同一写事务内先检查缺料项；缺料是独立于缺陷的持久标记，只有重新备料成功或取消工单才清除。 |
+| 重新备料只补缺料项、按现有选料规则一次补齐 | `re-reserve` 对缺料工单仅释放缺料项片段（健康项与其他工单仍是阻塞区间），用同一套「卷号、段起点」回溯规划一次补齐全部缺料项；任一项无解则 409 且原状态不变。补齐后仍按现有缺陷规则判定 `blocked`。 |
+| 过账一次生效、可按盘点号查询 | 差异凭证、余料/消耗卷快照、工单变化与盘点状态在同一 `BEGIN IMMEDIATE` 事务写入；`GET /stocktakes/{no}` 返回底稿、上报与完整结算（实见、剔除、缺失、影响卷、余料、工单项）。 |
+| 等价重试幂等、过账后改报拒绝 | 上报规范化指纹存于 `stocktakes.request_fingerprint`；已过账时指纹相同返回原结算（不产生事件、不扣库），不同返回 409。 |
+| 盘点与其他写操作并发等价于某个完整先后 | 开盘、过账与领料、返库、隔离放行、其他盘点、工单请求都在 `BEGIN IMMEDIATE` 中串行化；剔除集合按已提交审计事实（领料/隔离/历轮凭证）计算，故每个结果对应一个完整的提交顺序。 |
+| 盘点审计不可改写 | 盘点、底稿、上报、差异凭证、结算区间、影响卷、工单变化均有不可 UPDATE/DELETE 触发器；旧库启动时自动建新表且不动旧数据。 |
 
 ## API 摘要
 
@@ -112,6 +136,9 @@ python3 -m venv .venv
 | POST | `/api/v1/work-orders/{no}/cancel` | 取消未领出的工单，释放整单预留 |
 | POST | `/api/v1/work-orders/{no}/re-reserve` | 给被阻塞工单重新备料（成功才替换原预留） |
 | POST | `/api/v1/work-orders/{no}/pick` | 开工一次领齐整单，返回逐项交接与原料出处 |
+| POST | `/api/v1/stocktakes` | 盘点开盘 `{stocktake_no, roll_ids:[...]}`,冻结底稿（长度与出处） |
+| GET | `/api/v1/stocktakes` / `/api/v1/stocktakes/{no}` | 查盘点及其过账结算（按盘点号） |
+| POST | `/api/v1/stocktakes/{no}/posting` | 提交实见范围并一次过账；等价重试幂等，改报 409 |
 
 切分要求至少两段且长度之和等于该卷长度；拼接要求至少两卷、无重复、均为在库卷。
 
@@ -212,6 +239,54 @@ curl -s -XPOST localhost:8000/api/v1/rolls/2/cuts -H 'content-type: application/
      -d '{"lengths_mm":[40,60]}'                   # 允许：切点正好在预留边界
 ```
 
+### 盘点核销示例
+
+```bash
+# 以下假设空库（新的 WAREHOUSE_DB）
+curl -s -XPOST localhost:8000/api/v1/rolls -H 'content-type: application/json' \
+     -d '{"length_mm":1000}'                       # roll 1，底稿卷
+# 开盘：自定盘点号 ST-2026-01，取开盘时在库卷的长度与出处为底稿
+curl -s -XPOST localhost:8000/api/v1/stocktakes -H 'content-type: application/json' \
+     -d '{"stocktake_no":"ST-2026-01","roll_ids":[1]}'
+# 同一盘点号再次开盘 -> 409；开盘后切分/拼接/领料都可继续，仓库不停仓
+
+# 提交：按底稿卷号 + 卷内半开区间上报全部实见范围。
+# 只见到 [0,500)，[500,1000) 被判实物缺失（重叠/乱序/漏整卷都允许）
+curl -s -XPOST localhost:8000/api/v1/stocktakes/ST-2026-01/posting \
+     -H 'content-type: application/json' \
+     -d '{"reports":[{"roll_id":1,"start_mm":0,"end_mm":500}]}'
+# settlement:
+#   missing:  原卷 1 [500,1000)         —— 差异凭证并从实际所在卷扣除
+#   seen:     原卷 1 [0,500)
+#   excluded: []                        —— 开盘后领出/隔离/历轮核销的纸在此列出
+#   remainder_rolls: 一卷 500 mm，保留原卷出处；缺口两侧不会合成一卷
+
+# 等价实见范围（重叠写法）重试：返回同一结算，不再次扣库
+curl -s -XPOST localhost:8000/api/v1/stocktakes/ST-2026-01/posting \
+     -H 'content-type: application/json' \
+     -d '{"reports":[{"roll_id":1,"start_mm":0,"end_mm":300},
+                     {"roll_id":1,"start_mm":200,"end_mm":500}]}'
+# 过账后改成别的范围 -> 409；越出底稿（未知卷号/超长/空区间）-> 400
+curl -s localhost:8000/api/v1/stocktakes/ST-2026-01   # 按盘点号查完整结算
+```
+
+缺料工单的重新备料：
+
+```bash
+# 工单 WO-9 两项各 100 mm，分别落在同一卷 [0,100)、[100,200)
+curl -s -XPOST localhost:8000/api/v1/work-orders -H 'content-type: application/json' \
+     -d '{"work_order_no":"WO-9","items":[100,100]}'
+# 盘点确认第二项的纸缺失 -> 该项 short，仍存的纸释放回普通库存
+curl -s -XPOST localhost:8000/api/v1/stocktakes -H 'content-type: application/json' \
+     -d '{"stocktake_no":"ST-9","roll_ids":[1]}'
+curl -s -XPOST localhost:8000/api/v1/stocktakes/ST-9/posting \
+     -H 'content-type: application/json' \
+     -d '{"reports":[{"roll_id":1,"start_mm":0,"end_mm":100}]}'
+curl -s -XPOST localhost:8000/api/v1/work-orders/WO-9/pick   # 409：缺料工单不能领
+# 只为缺料项重新找合格纸，健康项的预留保持不动；失败则原状不变
+curl -s -XPOST localhost:8000/api/v1/work-orders/WO-9/re-reserve
+```
+
 ## 数据模型
 
 - `rolls`：所有编号（在库/已消耗），含 `is_origin`
@@ -227,6 +302,14 @@ curl -s -XPOST localhost:8000/api/v1/rolls/2/cuts -H 'content-type: application/
 - `work_orders` / `work_order_items`：工单身份（编号唯一、状态）、按输入顺序的用料长度
 - `work_order_reservations`：各项预留的原卷片段（实物身份，随切拼迁移坐标）
 - `work_order_handovers`：工单开工时逐项领出的内部交接（指向普通 `picks`）
+- `work_order_short_items`：盘点核销标记的缺料工单项（持久、独立于缺陷；重新备料或取消时清除）
+- `stocktakes`：盘点号（唯一）、开盘/过账事件、规范化后的上报指纹
+- `stocktake_baseline_rolls` / `stocktake_baseline_pieces`：开盘冻结的底稿卷与片段出处
+- `stocktake_reports`：过账时落库的规范化实见范围（底稿坐标）
+- `stocktake_variances`：差异凭证（按原卷区间合并的实物缺失）
+- `stocktake_settlement_amounts`：过账瞬间冻结的实见/剔除原卷区间，查询不随后续活动漂移
+- `stocktake_affected_rolls` / `stocktake_affected_roll_pieces`：过账消耗的卷与生成的余料（含出处快照）
+- `stocktake_work_order_changes` / `stocktake_wo_change_fragments`：缺料工单项及其缺失/释放片段
 - `events`：成功写操作的全局顺序（用于审计，并供竞争测试核对先后）
 
 ## 测试
@@ -240,3 +323,10 @@ SQLite 连接上的竞争。竞争测试还包括一个「先持有写锁、再�
 跨召回结清、撤销只停止未解决部分、隔离与放行、放行后正常领用、旧库迁移以及
 不可改写约束；`tests/test_races.py` 另含并发重复退回、退回与销毁竞争、并发放行、
 放行与新缺陷竞争，验证同一段材料恰有一个业务结果且状态一致。
+
+`tests/test_stocktake.py` 覆盖开盘底稿与唯一性、上报校验（越界/空区间/非底稿卷）、
+实见/缺失/剔除三分、切分拼接后按底稿坐标结算、缺口两侧余料分卷且保留出处、
+领出/隔离放行/历轮核销的剔除规则、开盘后入库不参与、缺料工单的标记与释放、
+重新备料的成功/失败路径与缺陷规则、幂等重试与改报拒绝、审计不可改写及旧库迁移。
+`tests/test_stocktake_races.py` 用真实 SQLite 线程验证并发开盘、并发过账只扣一次、
+过账与领料/工单领出竞争时结果对应某个完整的提交先后顺序。

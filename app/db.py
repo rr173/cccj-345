@@ -285,6 +285,153 @@ CREATE TABLE IF NOT EXISTS work_order_handovers (
     UNIQUE (work_order_id, item_no)
 );
 
+-- ------------------------------------------------------------------
+-- Stocktakes (inventory count / write-off)
+-- ------------------------------------------------------------------
+
+-- A stocktake is opened with the caller's own number.  Opening snapshots the
+-- chosen in-stock rolls as the counting baseline; the warehouse keeps running,
+-- so the snapshot is material identity (origin intervals), not a lock.  The
+-- same number can be opened only once and a posted stocktake never reopens.
+CREATE TABLE IF NOT EXISTS stocktakes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    stocktake_no    TEXT NOT NULL UNIQUE,
+    status          TEXT NOT NULL CHECK (status IN ('open', 'posted')),
+    opened_event_id INTEGER NOT NULL REFERENCES events(id),
+    posted_event_id INTEGER REFERENCES events(id),
+    request_fingerprint TEXT,
+    created_at      TEXT NOT NULL,
+    posted_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_stocktakes_status ON stocktakes(status);
+
+-- The rolls that were in stock when the stocktake opened, in input order,
+-- with a frozen copy of their pieces and provenance.  Roll numbers may be
+-- consumed later; the baseline stays addressable in its own coordinates.
+CREATE TABLE IF NOT EXISTS stocktake_baseline_rolls (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    stocktake_id  INTEGER NOT NULL REFERENCES stocktakes(id),
+    roll_id       INTEGER NOT NULL REFERENCES rolls(id),
+    seq           INTEGER NOT NULL CHECK (seq >= 0),
+    length_mm     INTEGER NOT NULL CHECK (length_mm > 0),
+    UNIQUE (stocktake_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_stocktake_baseline_rolls
+    ON stocktake_baseline_rolls(stocktake_id, roll_id);
+
+CREATE TABLE IF NOT EXISTS stocktake_baseline_pieces (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    baseline_roll_id INTEGER NOT NULL REFERENCES stocktake_baseline_rolls(id),
+    seq              INTEGER NOT NULL CHECK (seq >= 0),
+    position_mm      INTEGER NOT NULL CHECK (position_mm >= 0),
+    origin_roll_id   INTEGER NOT NULL REFERENCES origins(id),
+    origin_start_mm  INTEGER NOT NULL CHECK (origin_start_mm >= 0),
+    length_mm        INTEGER NOT NULL CHECK (length_mm > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_stocktake_baseline_pieces_origin
+    ON stocktake_baseline_pieces(origin_roll_id, origin_start_mm);
+
+-- The physical ranges the keeper actually saw, expressed in baseline
+-- coordinates.  Stored once, at posting time; overlap and order of the
+-- submission are normalised away by the fingerprint.
+CREATE TABLE IF NOT EXISTS stocktake_reports (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    stocktake_id     INTEGER NOT NULL REFERENCES stocktakes(id),
+    baseline_roll_id INTEGER NOT NULL REFERENCES stocktake_baseline_rolls(id),
+    seq              INTEGER NOT NULL CHECK (seq >= 0),
+    start_mm         INTEGER NOT NULL CHECK (start_mm >= 0),
+    end_mm           INTEGER NOT NULL CHECK (end_mm > start_mm),
+    UNIQUE (stocktake_id, seq)
+);
+
+-- The variance voucher: one immutable line per merged origin interval that
+-- was confirmed physically missing.  This is what the stock deduction audits.
+CREATE TABLE IF NOT EXISTS stocktake_variances (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    stocktake_id    INTEGER NOT NULL REFERENCES stocktakes(id),
+    seq             INTEGER NOT NULL CHECK (seq >= 0),
+    origin_roll_id  INTEGER NOT NULL REFERENCES origins(id),
+    origin_start_mm INTEGER NOT NULL CHECK (origin_start_mm >= 0),
+    length_mm       INTEGER NOT NULL CHECK (length_mm > 0),
+    UNIQUE (stocktake_id, seq)
+);
+
+-- The other two parts of the baseline partition, frozen at posting time so
+-- the queryable settlement never drifts with later warehouse activity.
+-- 'seen' is the reported material that was still in stock at posting;
+-- 'excluded' is baseline material that had left this count's scope.
+CREATE TABLE IF NOT EXISTS stocktake_settlement_amounts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    stocktake_id    INTEGER NOT NULL REFERENCES stocktakes(id),
+    kind            TEXT NOT NULL CHECK (kind IN ('seen', 'excluded')),
+    seq             INTEGER NOT NULL CHECK (seq >= 0),
+    origin_roll_id  INTEGER NOT NULL REFERENCES origins(id),
+    origin_start_mm INTEGER NOT NULL CHECK (origin_start_mm >= 0),
+    length_mm       INTEGER NOT NULL CHECK (length_mm > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_stocktake_settlement_amounts
+    ON stocktake_settlement_amounts(stocktake_id, kind, seq);
+
+-- Every stock roll the posting touched: consumed source rolls and the fresh
+-- remainder rolls.  Pieces are snapshotted because consumed rolls lose their
+-- live piece rows, so the settlement must remain self-contained.
+CREATE TABLE IF NOT EXISTS stocktake_affected_rolls (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    stocktake_id   INTEGER NOT NULL REFERENCES stocktakes(id),
+    roll_id        INTEGER NOT NULL REFERENCES rolls(id),
+    kind           TEXT NOT NULL CHECK (kind IN ('consumed', 'remainder')),
+    seq            INTEGER NOT NULL CHECK (seq >= 0),
+    length_mm      INTEGER NOT NULL CHECK (length_mm > 0),
+    UNIQUE (stocktake_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS stocktake_affected_roll_pieces (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    affected_roll_id INTEGER NOT NULL REFERENCES stocktake_affected_rolls(id),
+    seq              INTEGER NOT NULL CHECK (seq >= 0),
+    position_mm      INTEGER NOT NULL CHECK (position_mm >= 0),
+    origin_roll_id   INTEGER NOT NULL REFERENCES origins(id),
+    origin_start_mm  INTEGER NOT NULL CHECK (origin_start_mm >= 0),
+    length_mm        INTEGER NOT NULL CHECK (length_mm > 0)
+);
+
+-- Work-order items whose reservation the write-off touched.  Such an item is
+-- marked short and its still-existing paper is released back to ordinary
+-- stock (its reservation rows are deleted); other items keep theirs.
+CREATE TABLE IF NOT EXISTS stocktake_work_order_changes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    stocktake_id    INTEGER NOT NULL REFERENCES stocktakes(id),
+    work_order_id   INTEGER NOT NULL REFERENCES work_orders(id),
+    work_order_no   TEXT NOT NULL,
+    item_no         INTEGER NOT NULL CHECK (item_no >= 1),
+    length_mm       INTEGER NOT NULL CHECK (length_mm > 0),
+    seq             INTEGER NOT NULL CHECK (seq >= 0),
+    UNIQUE (stocktake_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS stocktake_wo_change_fragments (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    change_id        INTEGER NOT NULL REFERENCES stocktake_work_order_changes(id),
+    kind             TEXT NOT NULL CHECK (kind IN ('lost', 'released')),
+    seq              INTEGER NOT NULL CHECK (seq >= 0),
+    origin_roll_id   INTEGER NOT NULL REFERENCES origins(id),
+    origin_start_mm  INTEGER NOT NULL CHECK (origin_start_mm >= 0),
+    length_mm        INTEGER NOT NULL CHECK (length_mm > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_stocktake_wo_change_fragments
+    ON stocktake_wo_change_fragments(change_id, kind, seq);
+
+-- The live per-item shortage mark.  A row here makes the whole work order
+-- unpickable until the item is re-papered through re-reserve (which deletes
+-- the row) or the order is cancelled.
+CREATE TABLE IF NOT EXISTS work_order_short_items (
+    work_order_id  INTEGER NOT NULL REFERENCES work_orders(id),
+    item_no        INTEGER NOT NULL CHECK (item_no >= 1),
+    stocktake_id   INTEGER NOT NULL REFERENCES stocktakes(id),
+    marked_at      TEXT NOT NULL,
+    PRIMARY KEY (work_order_id, item_no)
+);
+
 -- Audit rows and handed-over material are append-only.  Defect intervals and
 -- their origin attribution are also immutable; only revocation is allowed.
 CREATE TRIGGER IF NOT EXISTS trg_events_no_update
@@ -421,6 +568,93 @@ BEGIN SELECT RAISE(ABORT, 'work-order hand-overs are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS trg_work_order_handovers_no_delete
 BEFORE DELETE ON work_order_handovers
 BEGIN SELECT RAISE(ABORT, 'work-order hand-overs are immutable'); END;
+
+-- A stocktake number is used once and a posting is permanent: only the single
+-- open -> posted transition is allowed, the audit tables are append-only.
+CREATE TRIGGER IF NOT EXISTS trg_stocktakes_no_delete
+BEFORE DELETE ON stocktakes
+BEGIN SELECT RAISE(ABORT, 'stocktakes are immutable audit records'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktakes_no_reopen
+BEFORE UPDATE OF status ON stocktakes
+WHEN OLD.status = 'posted' AND NEW.status = 'open'
+BEGIN SELECT RAISE(ABORT, 'a posted stocktake cannot be reopened'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktakes_core_immutable
+BEFORE UPDATE OF stocktake_no, opened_event_id, created_at ON stocktakes
+BEGIN SELECT RAISE(ABORT, 'stocktake identity is immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_baseline_no_update
+BEFORE UPDATE ON stocktake_baseline_rolls
+BEGIN SELECT RAISE(ABORT, 'stocktake baselines are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_baseline_no_delete
+BEFORE DELETE ON stocktake_baseline_rolls
+BEGIN SELECT RAISE(ABORT, 'stocktake baselines are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_baseline_pieces_no_update
+BEFORE UPDATE ON stocktake_baseline_pieces
+BEGIN SELECT RAISE(ABORT, 'stocktake baseline pieces are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_baseline_pieces_no_delete
+BEFORE DELETE ON stocktake_baseline_pieces
+BEGIN SELECT RAISE(ABORT, 'stocktake baseline pieces are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_reports_no_update
+BEFORE UPDATE ON stocktake_reports
+BEGIN SELECT RAISE(ABORT, 'stocktake reports are immutable once posted'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_reports_no_delete
+BEFORE DELETE ON stocktake_reports
+BEGIN SELECT RAISE(ABORT, 'stocktake reports are immutable once posted'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_variances_no_update
+BEFORE UPDATE ON stocktake_variances
+BEGIN SELECT RAISE(ABORT, 'stocktake variance vouchers are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_variances_no_delete
+BEFORE DELETE ON stocktake_variances
+BEGIN SELECT RAISE(ABORT, 'stocktake variance vouchers are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_settlement_amounts_no_update
+BEFORE UPDATE ON stocktake_settlement_amounts
+BEGIN SELECT RAISE(ABORT, 'stocktake settlement amounts are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_settlement_amounts_no_delete
+BEFORE DELETE ON stocktake_settlement_amounts
+BEGIN SELECT RAISE(ABORT, 'stocktake settlement amounts are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_affected_rolls_no_update
+BEFORE UPDATE ON stocktake_affected_rolls
+BEGIN SELECT RAISE(ABORT, 'stocktake affected-roll records are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_affected_rolls_no_delete
+BEFORE DELETE ON stocktake_affected_rolls
+BEGIN SELECT RAISE(ABORT, 'stocktake affected-roll records are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_affected_roll_pieces_no_update
+BEFORE UPDATE ON stocktake_affected_roll_pieces
+BEGIN SELECT RAISE(ABORT, 'stocktake affected-roll pieces are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_affected_roll_pieces_no_delete
+BEFORE DELETE ON stocktake_affected_roll_pieces
+BEGIN SELECT RAISE(ABORT, 'stocktake affected-roll pieces are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_work_order_changes_no_update
+BEFORE UPDATE ON stocktake_work_order_changes
+BEGIN SELECT RAISE(ABORT, 'stocktake work-order changes are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_work_order_changes_no_delete
+BEFORE DELETE ON stocktake_work_order_changes
+BEGIN SELECT RAISE(ABORT, 'stocktake work-order changes are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_wo_change_fragments_no_update
+BEFORE UPDATE ON stocktake_wo_change_fragments
+BEGIN SELECT RAISE(ABORT, 'stocktake work-order change fragments are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_stocktake_wo_change_fragments_no_delete
+BEFORE DELETE ON stocktake_wo_change_fragments
+BEGIN SELECT RAISE(ABORT, 'stocktake work-order change fragments are immutable'); END;
 """
 
 

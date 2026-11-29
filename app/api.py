@@ -96,6 +96,28 @@ class WorkOrderIn(BaseModel):
     )
 
 
+class StocktakeOpenIn(BaseModel):
+    stocktake_no: StrictInt | str = Field(description="库管自定的盘点号，全局唯一")
+    roll_ids: list[StrictInt] = Field(
+        min_length=1, description="开盘时在库、纳入本次盘点的卷号"
+    )
+
+
+class StocktakeReportIn(BaseModel):
+    roll_id: StrictInt = Field(description="底稿卷号（开盘时的在库卷编号）")
+    start_mm: StrictInt = Field(ge=0, description="卷内半开区间起点（含）")
+    end_mm: StrictInt = Field(gt=0, description="卷内半开区间终点（不含）")
+
+
+class StocktakePostIn(BaseModel):
+    reports: list[StocktakeReportIn] = Field(
+        description=(
+            "按底稿卷号和卷内半开毫米区间标注的全部实见范围；"
+            "允许漏报整卷、区间重叠或乱序"
+        )
+    )
+
+
 # --------------------------------------------------------------------------
 # serialisation
 # --------------------------------------------------------------------------
@@ -348,6 +370,34 @@ def create_app(db_path: str = DEFAULT_DB_PATH) -> FastAPI:
                 roll_json(v) for v in handover["remainders"]
             ]
         return jsonable_encoder(result)
+
+    # ------------------------------------------------------------------
+    # stocktakes (inventory count / write-off)
+    # ------------------------------------------------------------------
+
+    @router.post("/stocktakes", status_code=201)
+    def open_stocktake(body: StocktakeOpenIn, conn=Depends(db)):
+        return repo.open_stocktake(conn, body.stocktake_no, body.roll_ids)
+
+    @router.get("/stocktakes")
+    def list_stocktakes(conn=Depends(db)):
+        return repo.list_stocktakes(conn)
+
+    @router.get("/stocktakes/{stocktake_no}")
+    def get_stocktake(stocktake_no: str, conn=Depends(db)):
+        return repo.stocktake_json(conn, stocktake_no)
+
+    @router.post("/stocktakes/{stocktake_no}/posting")
+    def post_stocktake(stocktake_no: str, body: StocktakePostIn, conn=Depends(db)):
+        reports = [
+            {
+                "roll_id": item.roll_id,
+                "start_mm": item.start_mm,
+                "end_mm": item.end_mm,
+            }
+            for item in body.reports
+        ]
+        return repo.post_stocktake(conn, stocktake_no, reports)
 
     app.include_router(router)
     return app

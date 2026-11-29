@@ -128,6 +128,28 @@ def item_spans(work_order_view):
     ]
 
 
+def open_stocktake(client, stocktake_no, roll_ids):
+    return client.post(
+        "/api/v1/stocktakes",
+        json={"stocktake_no": stocktake_no, "roll_ids": roll_ids},
+    )
+
+
+def post_stocktake(client, stocktake_no, reports):
+    return client.post(
+        f"/api/v1/stocktakes/{stocktake_no}/posting",
+        json={"reports": reports},
+    )
+
+
+def seen(roll_id, start, end):
+    return {"roll_id": roll_id, "start_mm": start, "end_mm": end}
+
+
+def get_stocktake(client, stocktake_no):
+    return ok(client.get(f"/api/v1/stocktakes/{stocktake_no}"))
+
+
 def assert_piece_chain(roll):
     """Pieces are ordered, contiguous in-position and cover the roll length."""
     position = 0

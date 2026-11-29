@@ -80,6 +80,22 @@ class ReleaseIn(BaseModel):
     inspector: str | None = None
 
 
+class WorkOrderItemIn(BaseModel):
+    length_mm: StrictInt = Field(gt=0, description="该项用料长度，整数毫米")
+
+
+class WorkOrderIn(BaseModel):
+    work_order_no: StrictInt | str = Field(description="调用方提供的工单编号")
+    items: list[StrictInt | WorkOrderItemIn] = Field(
+        min_length=1,
+        max_length=repo.MAX_WORK_ORDER_ITEMS,
+        description=(
+            "按输入顺序编号的用料，每项为正整数毫米；"
+            "可写作 [10, 20] 或 [{\"length_mm\": 10}, ...]"
+        ),
+    )
+
+
 # --------------------------------------------------------------------------
 # serialisation
 # --------------------------------------------------------------------------
@@ -151,7 +167,8 @@ def create_app(db_path: str = DEFAULT_DB_PATH) -> FastAPI:
         version="1.0.0",
         description=(
             "原卷入库、切分/拼接、缺陷登记与撤销、按缺陷区间查询现存命中、"
-            "以及单卷连续无缺陷领料。长度与位置一律为整数毫米。"
+            "单卷连续无缺陷领料，以及生产工单整单备料与开工一次领齐。"
+            "长度与位置一律为整数毫米。"
         ),
         lifespan=lifespan,
     )
@@ -293,6 +310,43 @@ def create_app(db_path: str = DEFAULT_DB_PATH) -> FastAPI:
         )
         result = dict(result)
         result["roll"] = roll_json(result["roll"])
+        return jsonable_encoder(result)
+
+    # ------------------------------------------------------------------
+    # production work orders
+    # ------------------------------------------------------------------
+
+    @router.post("/work-orders", status_code=201)
+    def create_work_order(body: WorkOrderIn, conn=Depends(db)):
+        lengths = [
+            item if isinstance(item, int) else item.length_mm
+            for item in body.items
+        ]
+        return repo.create_work_order(conn, body.work_order_no, lengths)
+
+    @router.get("/work-orders")
+    def list_work_orders(conn=Depends(db)):
+        return repo.list_work_orders(conn)
+
+    @router.get("/work-orders/{work_order_no}")
+    def get_work_order(work_order_no: str, conn=Depends(db)):
+        return repo.get_work_order(conn, work_order_no)
+
+    @router.post("/work-orders/{work_order_no}/cancel")
+    def cancel_work_order(work_order_no: str, conn=Depends(db)):
+        return repo.cancel_work_order(conn, work_order_no)
+
+    @router.post("/work-orders/{work_order_no}/re-reserve")
+    def re_reserve_work_order(work_order_no: str, conn=Depends(db)):
+        return repo.re_reserve_work_order(conn, work_order_no)
+
+    @router.post("/work-orders/{work_order_no}/pick", status_code=201)
+    def pick_work_order(work_order_no: str, conn=Depends(db)):
+        result = repo.pick_work_order(conn, work_order_no)
+        for handover in result["handovers"]:
+            handover["remainders"] = [
+                roll_json(v) for v in handover["remainders"]
+            ]
         return jsonable_encoder(result)
 
     app.include_router(router)

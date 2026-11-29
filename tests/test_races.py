@@ -532,3 +532,142 @@ def test_concurrent_new_defect_and_release_never_let_flagged_material_out(db_pat
         assert offenders == []
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# production work-order races
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_create_with_same_number_succeeds_once(db_path):
+    path = str(db_path)
+
+    for i in range(10):
+        number = f"RACE-{i}"
+        conn = connect(path)
+        try:
+            # A fresh roll so two 40 mm reservations can both fit in stock and
+            # the only race under test is the duplicate work-order number.
+            repo.register_roll(conn, 100)
+        finally:
+            conn.close()
+        outcomes = _race(
+            path,
+            [
+                lambda conn: repo.create_work_order(conn, number, [40]),
+                lambda conn: repo.create_work_order(conn, number, [40]),
+            ],
+        )
+        winners = [o for o in outcomes if not isinstance(o, Exception)]
+        assert len(winners) == 1, outcomes
+        loser = next(o for o in outcomes if isinstance(o, Exception))
+        assert isinstance(loser, Conflict)
+        assert "already exists" in str(loser)
+
+    conn = connect(path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM work_orders").fetchone()[0] == 10
+    finally:
+        conn.close()
+
+
+def test_concurrent_orders_never_overlap(db_path):
+    path = str(db_path)
+    conn = connect(path)
+    try:
+        repo.register_roll(conn, 100)
+    finally:
+        conn.close()
+
+    outcomes = _race(
+        path,
+        [
+            lambda conn: repo.create_work_order(conn, "A", [50]),
+            lambda conn: repo.create_work_order(conn, "B", [50]),
+        ],
+    )
+    winners = [o for o in outcomes if not isinstance(o, Exception)]
+    assert len(winners) == 2, outcomes
+    # Exactly [0,50) and [50,100) are reserved, disjointly.
+    conn = connect(path)
+    try:
+        intervals = [
+            (int(r["start_mm"]), int(r["start_mm"]) + int(r["length_mm"]))
+            for r in conn.execute(
+                "SELECT origin_start_mm AS start_mm, length_mm "
+                "FROM work_order_reservations"
+            )
+        ]
+        assert sorted(intervals) == [(0, 50), (50, 100)]
+    finally:
+        conn.close()
+
+
+def test_concurrent_work_order_pick_and_defect_never_hand_out_flagged_paper(db_path):
+    """Either the whole order is picked out in one event, or it stays blocked.
+
+    Each iteration gets a fresh roll and its own work-order number, so state
+    from earlier iterations cannot influence this one.
+    """
+    path = str(db_path)
+    picked_orders = 0
+    for i in range(20):
+        conn = connect(path)
+        try:
+            roll = repo.register_roll(conn, 200)
+            repo.create_work_order(conn, f"WO-{i}", [100, 100])
+        finally:
+            conn.close()
+        number = f"WO-{i}"
+
+        def do_pick(conn):
+            return repo.pick_work_order(conn, number)
+
+        def do_defect(conn):
+            return repo.register_defect(conn, roll.roll_id, 0, 10, "alice")
+
+        outcomes = _race(path, [do_pick, do_defect])
+        pick_outcome, defect_outcome = outcomes
+        assert not isinstance(defect_outcome, Exception), defect_outcome
+
+        conn = connect(path)
+        try:
+            status = conn.execute(
+                "SELECT status FROM work_orders WHERE work_order_no = ?",
+                (number,),
+            ).fetchone()[0]
+            handovers = conn.execute(
+                "SELECT COUNT(*) FROM work_order_handovers "
+                "WHERE work_order_id = ("
+                "  SELECT id FROM work_orders WHERE work_order_no = ?)",
+                (number,),
+            ).fetchone()[0]
+            if isinstance(pick_outcome, Exception):
+                assert status in ("reserved", "blocked")
+                assert handovers == 0
+            else:
+                assert status == "picked"
+                picked_orders += 1
+                # Every handed-over fragment must be free of any defect whose
+                # event preceded the hand-over's.
+                offenders = conn.execute(
+                    """
+                    SELECT 1
+                      FROM work_order_handovers AS h
+                      JOIN pick_fragments AS f ON f.pick_id = h.pick_id
+                      JOIN defects AS d
+                        ON d.origin_roll_id = f.origin_roll_id
+                       AND d.active = 1
+                       AND d.event_id < h.event_id
+                     WHERE h.work_order_id = (
+                               SELECT id FROM work_orders WHERE work_order_no = ?)
+                       AND f.origin_start_mm < d.end_mm
+                       AND f.origin_start_mm + f.length_mm > d.start_mm
+                    """,
+                    (number,),
+                ).fetchall()
+                assert offenders == []
+        finally:
+            conn.close()
+
+    assert 0 < picked_orders <= 20

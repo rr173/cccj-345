@@ -44,6 +44,12 @@ python3 -m venv .venv
 - **隔离品与放行（quarantine / release）**：退回材料进入隔离，保留原卷出处。仓库
   可按隔离品内坐标复检放行一段：该段须仍在隔离中，且放行时不命中任何有效缺陷。
   放行产生保留出处的新的在库卷，其余部分继续隔离。
+- **生产工单（work order）**：调用方给定工单编号，一张工单含 1 至 12 项用料，
+  按输入顺序编号，每项长度为正整数毫米。**备料**时一次性为整单每项在**单个在库卷**
+  上留出一整段合格纸（可跨卷内粘接处），各项互不重叠，也不占用别的工单的预留。
+  预留期间普通领料、切卷、拼接照常进行；预留以**原卷片段**记录，所以卷号或段坐标
+  变化后仍能定位同一段实物。工单可被查询、取消；命中有效缺陷时显示为 `blocked`
+  并保留原预留；开工时**一次领齐**整单，任一项被阻塞则一项都不领出。
 
 ## 核心规则如何落实
 
@@ -69,6 +75,18 @@ python3 -m venv .venv
 | 放行须复检且不命中有效缺陷 | 放行在同一写事务中重新读取 `active` 缺陷，任何重叠返回 409；成功则生成保留原卷出处的新在库卷。 |
 | 事后交接/退回/缺陷不改写历史处置 | `dispositions`、`recalls`、`releases`、隔离片段均有不可改写触发器；已解决的召回区段不会被后续操作重新打开。 |
 | 同一段材料不会因并发重复处理 | 所有召回写操作都在 `BEGIN IMMEDIATE` 中读取并校验，SQLite 串行化后只有一个请求能看到 `pending` 状态或 `in_quarantine` 状态。 |
+| 工单整单备料、失败无部分预留 | `POST /work-orders` 在同一写事务内规划整单；任一项无解则返回 409 且不写任何行。 |
+| 备料不得因先选一项而误报缺料 | 规划按「卷号、段起点」深度优先并**回溯**：把某项放在第一个可行空隙不成立时，会回退尝试更后位置/卷；空闲容量只取决于各空隙剩余长度，故对不可行状态做记忆化而不失完备。 |
+| 多解取字典序最小 | 候选按卷号、再按段起点排序，取到的第一个完整方案即为按工单项顺序比较 `(卷号, 段起点)` 的字典序最小值；同一空隙内起点越小越优先。 |
+| 各项不重叠、不占用他单预留 | 规划把本单已选段与其它 live 工单的原卷片段一并作为阻塞区间。 |
+| 预留期间普通领料只取未预留纸、沿用原选料顺序 | `pick` 的阻塞区间在缺陷之外并入所有 live 工单预留；仍按最小卷号、卷内最小起点选段。 |
+| 预留以实物身份存续、坐标可迁移 | 预留按 `(原卷号, 原卷区间)` 片段存储，查询/领出时实时投影到当前在库片段，故切卷、拼接、邻料领料后仍指同一段实物。 |
+| 切口不得落在预留内部 | `cut` 前把各预留项投影成本卷区间，任何切点严格落在某项区间内部即 409；落在两项之间合法。 |
+| 缺陷命中预留即阻塞并保留预留 | `work_order_json` 由当前有效缺陷实时推导 `blocked`，不写状态；撤销后若无其他有效缺陷命中则恢复 `reserved`。 |
+| 重新备料仅在成功时替换 | `POST /work-orders/{no}/re-reserve` 在写事务内以本单现有预留为可用纸重新规划；失败 409 且原预留原封不动。 |
+| 开工一次领齐、任一阻塞则不领 | `POST /work-orders/{no}/pick` 先校验无有效缺陷命中，再逐项作为普通内部领料（`customer_id=NULL`）落库；整单失败则整事务回滚。 |
+| 工单领料不重复交接 | 同一工单 `status` 变为 `picked`，再次领出返回 409；`work_order_handovers.pick_id` 唯一且不可改写。 |
+| 工单操作与库存/质检并发一致 | 所有工单写操作都在 `BEGIN IMMEDIATE` 中完成，缺陷登记、领料、切拼与工单操作串行化；失败请求整体回滚。 |
 
 ## API 摘要
 
@@ -89,6 +107,11 @@ python3 -m venv .venv
 | POST | `/api/v1/recalls/{id}/dispositions` | 登记退回/销毁 `{customer_id,pick_id,start_mm,end_mm,kind,actor?}` |
 | GET | `/api/v1/quarantine?status=` / `/api/v1/quarantine/{id}` | 查看隔离品（含片段出处） |
 | POST | `/api/v1/quarantine/{id}/releases` | 复检放行 `{start_mm,end_mm,inspector?}` |
+| POST | `/api/v1/work-orders` | 备料（整单预留）`{work_order_no, items:[长度...]}` |
+| GET | `/api/v1/work-orders` / `/api/v1/work-orders/{no}` | 查工单状态、各项当前卷号与区间 |
+| POST | `/api/v1/work-orders/{no}/cancel` | 取消未领出的工单，释放整单预留 |
+| POST | `/api/v1/work-orders/{no}/re-reserve` | 给被阻塞工单重新备料（成功才替换原预留） |
+| POST | `/api/v1/work-orders/{no}/pick` | 开工一次领齐整单，返回逐项交接与原料出处 |
 
 切分要求至少两段且长度之和等于该卷长度；拼接要求至少两卷、无重复、均为在库卷。
 
@@ -134,6 +157,61 @@ curl -s -XPOST localhost:8000/api/v1/quarantine/1/releases -H 'content-type: app
      -d '{"start_mm":0,"end_mm":20,"inspector":"qa"}'
 ```
 
+### 工单备料与开工领料示例
+
+```bash
+# 以下假设空库（新的 WAREHOUSE_DB）
+curl -s -XPOST localhost:8000/api/v1/rolls -H 'content-type: application/json' \
+     -d '{"length_mm":1000}'                       # roll 1
+# 工单 WO-1001：两项 300 mm、200 mm，按输入顺序编号
+curl -s -XPOST localhost:8000/api/v1/work-orders -H 'content-type: application/json' \
+     -d '{"work_order_no":"WO-1001","items":[300,200]}'
+# items: [{"item_no":1,"roll_id":1,"start_mm":0,"end_mm":300,...},
+#         {"item_no":2,"roll_id":1,"start_mm":300,"end_mm":500,...}]
+
+# 普通领料只能取未预留的纸，仍按原有顺序选最小卷号、最小起点
+curl -s -XPOST localhost:8000/api/v1/picks -H 'content-type: application/json' \
+     -d '{"length_mm":100}'                        # 从 roll 1 的 500 mm 起领出
+# 查询工单：预留仍是同一段实物，卷号/坐标随余料迁移
+curl -s localhost:8000/api/v1/work-orders/WO-1001
+
+# 在预留区段之外切卷、或整体拼接均可；切口规则见下例
+
+# 新缺陷命中某项预留 -> 工单显示 blocked，原预留保留
+curl -s -XPOST localhost:8000/api/v1/defects -H 'content-type: application/json' \
+     -d '{"origin_roll_id":1,"start_mm":0,"end_mm":50,"inspector":"alice"}'
+curl -s localhost:8000/api/v1/work-orders/WO-1001   # status: "blocked"
+
+# 被阻塞时开工领料：整单失败，不领出任何一项
+curl -s -XPOST localhost:8000/api/v1/work-orders/WO-1001/pick   # 409
+
+# 请求重新备料：成功才替换原预留，失败则原预留全部保留
+curl -s -XPOST localhost:8000/api/v1/work-orders/WO-1001/re-reserve
+
+# 撤销缺陷后按仍有效缺陷重新判断；恢复可领即可开工
+curl -s -XPOST localhost:8000/api/v1/defects/1/revoke -H 'content-type: application/json' \
+     -d '{"inspector":"alice"}'
+curl -s -XPOST localhost:8000/api/v1/work-orders/WO-1001/pick
+# handovers: 每项给出 pick_id、source_roll_id、start/end、fragments(原卷出处)
+#            与 remainders（余料新卷，其他工单预留随余料保留）
+
+# 取消尚未领出的工单，释放整单预留
+curl -s -XPOST localhost:8000/api/v1/work-orders/WO-1001/cancel
+```
+
+切口规则可单独验证（新开一卷，预留 [0,40)）：
+
+```bash
+curl -s -XPOST localhost:8000/api/v1/rolls -H 'content-type: application/json' \
+     -d '{"length_mm":100}'                        # roll 2
+curl -s -XPOST localhost:8000/api/v1/work-orders -H 'content-type: application/json' \
+     -d '{"work_order_no":"WO-2001","items":[40]}' # 预留 roll 2 [0,40)
+curl -s -XPOST localhost:8000/api/v1/rolls/2/cuts -H 'content-type: application/json' \
+     -d '{"lengths_mm":[20,80]}'                   # 409：切点在预留内部
+curl -s -XPOST localhost:8000/api/v1/rolls/2/cuts -H 'content-type: application/json' \
+     -d '{"lengths_mm":[40,60]}'                   # 允许：切点正好在预留边界
+```
+
 ## 数据模型
 
 - `rolls`：所有编号（在库/已消耗），含 `is_origin`
@@ -146,6 +224,9 @@ curl -s -XPOST localhost:8000/api/v1/quarantine/1/releases -H 'content-type: app
 - `dispositions`：不可改写的退回/销毁事实
 - `quarantine_items` / `quarantine_pieces`：隔离品及其原卷片段出处
 - `releases` / `release_remainders`：放行记录、生成的在库卷与继续隔离的余料
+- `work_orders` / `work_order_items`：工单身份（编号唯一、状态）、按输入顺序的用料长度
+- `work_order_reservations`：各项预留的原卷片段（实物身份，随切拼迁移坐标）
+- `work_order_handovers`：工单开工时逐项领出的内部交接（指向普通 `picks`）
 - `events`：成功写操作的全局顺序（用于审计，并供竞争测试核对先后）
 
 ## 测试

@@ -98,6 +98,36 @@ def release(client, item_id, start, end, inspector=None):
     return client.post(f"/api/v1/quarantine/{item_id}/releases", json=body)
 
 
+def create_work_order(client, work_order_no, items):
+    return client.post(
+        "/api/v1/work-orders",
+        json={"work_order_no": work_order_no, "items": items},
+    )
+
+
+def get_work_order(client, work_order_no):
+    return ok(client.get(f"/api/v1/work-orders/{work_order_no}"))
+
+
+def cancel_work_order(client, work_order_no):
+    return client.post(f"/api/v1/work-orders/{work_order_no}/cancel")
+
+
+def re_reserve_work_order(client, work_order_no):
+    return client.post(f"/api/v1/work-orders/{work_order_no}/re-reserve")
+
+
+def pick_work_order(client, work_order_no):
+    return client.post(f"/api/v1/work-orders/{work_order_no}/pick")
+
+
+def item_spans(work_order_view):
+    return [
+        (item["roll_id"], item["start_mm"], item["end_mm"])
+        for item in work_order_view["items"]
+    ]
+
+
 def assert_piece_chain(roll):
     """Pieces are ordered, contiguous in-position and cover the roll length."""
     position = 0

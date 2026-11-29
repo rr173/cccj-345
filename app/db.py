@@ -222,6 +222,69 @@ CREATE TABLE IF NOT EXISTS release_remainders (
     UNIQUE (release_id, part)
 );
 
+-- ------------------------------------------------------------------
+-- Production work orders
+-- ------------------------------------------------------------------
+
+-- A work order is identified by the caller's work-order number.  While it is
+-- 'reserved', its items hold physical material (origin intervals) out of
+-- ordinary picking.  A work order whose reservations hit an active defect is
+-- reported as 'blocked'; that is derived from the defect table, not stored,
+-- so revoking the defect restores it to 'reserved' when nothing else hits.
+CREATE TABLE IF NOT EXISTS work_orders (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_no  TEXT NOT NULL UNIQUE,
+    status         TEXT NOT NULL CHECK (status IN ('reserved', 'picked', 'cancelled')),
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT,
+    picked_at      TEXT,
+    cancelled_at   TEXT,
+    event_id       INTEGER NOT NULL REFERENCES events(id)
+);
+CREATE INDEX IF NOT EXISTS idx_work_orders_status ON work_orders(status);
+
+CREATE TABLE IF NOT EXISTS work_order_items (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id  INTEGER NOT NULL REFERENCES work_orders(id),
+    item_no        INTEGER NOT NULL CHECK (item_no >= 1),
+    length_mm      INTEGER NOT NULL CHECK (length_mm > 0),
+    UNIQUE (work_order_id, item_no)
+);
+
+-- One item's reservation is a contiguous span of one stock roll at reserve
+-- time.  It is stored as the ordered origin fragments that span makes up,
+-- because origin provenance is permanent while stock roll numbers and
+-- in-roll positions change under cuts, joins and ordinary picking.  Every
+-- fragment is physically the same material for the whole reservation, so
+-- a work order can always be located again.
+CREATE TABLE IF NOT EXISTS work_order_reservations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id   INTEGER NOT NULL REFERENCES work_orders(id),
+    item_no         INTEGER NOT NULL CHECK (item_no >= 1),
+    seq             INTEGER NOT NULL CHECK (seq >= 0),
+    origin_roll_id  INTEGER NOT NULL REFERENCES origins(id),
+    origin_start_mm INTEGER NOT NULL CHECK (origin_start_mm >= 0),
+    length_mm       INTEGER NOT NULL CHECK (length_mm > 0),
+    UNIQUE (work_order_id, item_no, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_work_order_reservations_origin
+    ON work_order_reservations(origin_roll_id, origin_start_mm);
+CREATE INDEX IF NOT EXISTS idx_work_order_reservations_order
+    ON work_order_reservations(work_order_id, item_no, seq);
+
+-- The hand-over of one work-order item.  It points at an ordinary internal
+-- pick record (customer_id IS NULL), so the item keeps the same immutable
+-- provenance and remainder bookkeeping as every other pick.
+CREATE TABLE IF NOT EXISTS work_order_handovers (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_order_id  INTEGER NOT NULL REFERENCES work_orders(id),
+    item_no        INTEGER NOT NULL CHECK (item_no >= 1),
+    pick_id        INTEGER NOT NULL UNIQUE REFERENCES picks(id),
+    created_at     TEXT NOT NULL,
+    event_id       INTEGER NOT NULL REFERENCES events(id),
+    UNIQUE (work_order_id, item_no)
+);
+
 -- Audit rows and handed-over material are append-only.  Defect intervals and
 -- their origin attribution are also immutable; only revocation is allowed.
 CREATE TRIGGER IF NOT EXISTS trg_events_no_update
@@ -326,6 +389,38 @@ BEGIN SELECT RAISE(ABORT, 'release records are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS trg_releases_no_delete
 BEFORE DELETE ON releases
 BEGIN SELECT RAISE(ABORT, 'release records are immutable'); END;
+
+-- Work-order reservations can only be replaced through the re-reserve path;
+-- a work order's identity (number, item lengths, item numbers) never changes,
+-- and a hand-over record is an immutable audit fact.
+CREATE TRIGGER IF NOT EXISTS trg_work_orders_no_delete
+BEFORE DELETE ON work_orders
+BEGIN SELECT RAISE(ABORT, 'work orders are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_orders_core_immutable
+BEFORE UPDATE OF work_order_no, created_at, event_id ON work_orders
+BEGIN SELECT RAISE(ABORT, 'work-order identity is immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_orders_no_reopen
+BEFORE UPDATE OF status ON work_orders
+WHEN OLD.status IN ('picked', 'cancelled') AND NEW.status = 'reserved'
+BEGIN SELECT RAISE(ABORT, 'a finished work order cannot be reopened'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_order_items_no_delete
+BEFORE DELETE ON work_order_items
+BEGIN SELECT RAISE(ABORT, 'work-order item list is immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_order_items_no_update
+BEFORE UPDATE ON work_order_items
+BEGIN SELECT RAISE(ABORT, 'work-order item list is immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_order_handovers_no_update
+BEFORE UPDATE ON work_order_handovers
+BEGIN SELECT RAISE(ABORT, 'work-order hand-overs are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_order_handovers_no_delete
+BEFORE DELETE ON work_order_handovers
+BEGIN SELECT RAISE(ABORT, 'work-order hand-overs are immutable'); END;
 """
 
 
